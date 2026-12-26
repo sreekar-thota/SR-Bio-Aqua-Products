@@ -69,7 +69,7 @@ export const PRODUCTS = [
     category: 'Oxygen Supplements',
     image: '/images/oxy-tab.png',
     description: 'Immediate oxygen booster for pond water',
-    packSize: '10 kg bag',
+    packSize: '10 kg Bucket',
     benefits: [
       'Immediately elevates dissolved oxygen levels in pond water',
       'Prevents mass mortalities from low oxygen emergency',
@@ -86,7 +86,7 @@ export const PRODUCTS = [
     category: 'Oxygen Supplements',
     image: '/images/oxy-granules.png',
     description: 'Fast-acting granular oxygen supplement',
-    packSize: '10 kg bag',
+    packSize: '10 kg Bucket',
     benefits: [
       'Fast-acting granular oxygen supplement for uniform broadcast',
       'Prevents mass mortalities during night-time or cloudy weather oxygen drops',

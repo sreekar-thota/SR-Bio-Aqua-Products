@@ -24,12 +24,15 @@ export default function ClickStack({
   depthOpacity = 0,
   className = "",
   cardClassName = "",
-  onCardChange = null
+  onCardChange = null,
+  autoPlayInterval = 3000
 }) {
   const [order, setOrder] = useState(() => items.map((_, i) => i));
   const isAnimating = useRef(false);
   const cardRefs = useRef([]);
   const containerRef = useRef(null);
+  const timerRef = useRef(null);
+  const handleNextRef = useRef(null);
 
   // Responsive spread measurement
   const [effectiveSpreadX, setEffectiveSpreadX] = useState(spreadX);
@@ -143,6 +146,39 @@ export default function ClickStack({
 
   const activeIndex = order[0] ?? 0;
 
+  useEffect(() => {
+    handleNextRef.current = handleNext;
+  }, [handleNext]);
+
+  const startAutoPlay = useCallback(() => {
+    if (timerRef.current) {
+      clearInterval(timerRef.current);
+      timerRef.current = null;
+    }
+    if (!autoPlayInterval || autoPlayInterval <= 0 || items.length <= 1) return;
+
+    timerRef.current = setInterval(() => {
+      if (handleNextRef.current) {
+        handleNextRef.current();
+      }
+    }, autoPlayInterval);
+  }, [autoPlayInterval, items.length]);
+
+  useEffect(() => {
+    startAutoPlay();
+    return () => {
+      if (timerRef.current) {
+        clearInterval(timerRef.current);
+        timerRef.current = null;
+      }
+    };
+  }, [startAutoPlay]);
+
+  const handleManualNext = useCallback(() => {
+    handleNext();
+    startAutoPlay();
+  }, [handleNext, startAutoPlay]);
+
   return (
     <div 
       ref={containerRef}
@@ -154,11 +190,11 @@ export default function ClickStack({
     >
       <div 
         className="click-stack-container"
-        onClick={handleNext}
+        onClick={handleManualNext}
         onKeyDown={(e) => {
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
-            handleNext();
+            handleManualNext();
           }
         }}
         role="button"
@@ -186,16 +222,12 @@ export default function ClickStack({
         })}
       </div>
 
-      {/* Stack interaction hint badge */}
-      <div className="click-stack-footer" onClick={handleNext}>
+      {/* Stack interaction counter badge */}
+      <div className="click-stack-footer" onClick={handleManualNext}>
         <div className="click-stack-counter">
           <span className="click-stack-counter-current">{activeIndex + 1}</span>
           <span className="click-stack-counter-slash">/</span>
           <span className="click-stack-counter-total">{items.length}</span>
-        </div>
-        <div className="click-stack-hint">
-          <span className="click-stack-hint-dot" aria-hidden="true"></span>
-          <span>Click to flip</span>
         </div>
       </div>
     </div>
