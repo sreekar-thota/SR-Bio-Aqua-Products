@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Menu, X, MessageSquare, Phone } from 'lucide-react';
 import { COMPANY_INFO, COMPANY_PHONE } from '../data/company';
 import { getGeneralWhatsAppUrl } from '../data/products';
@@ -6,6 +6,7 @@ import { getGeneralWhatsAppUrl } from '../data/products';
 export default function Navbar() {
   const [isScrolled, setIsScrolled] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const logoClickRef = useRef({ count: 0, firstClickAt: 0, timer: null });
 
   useEffect(() => {
     const handleScroll = () => {
@@ -13,6 +14,14 @@ export default function Navbar() {
     };
     window.addEventListener('scroll', handleScroll, { passive: true });
     return () => window.removeEventListener('scroll', handleScroll);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (logoClickRef.current.timer) {
+        clearTimeout(logoClickRef.current.timer);
+      }
+    };
   }, []);
 
   const handleLinkClick = (e, targetId) => {
@@ -30,6 +39,40 @@ export default function Navbar() {
     }
   };
 
+  const handleLogoClick = (e) => {
+    const state = logoClickRef.current;
+    const now = Date.now();
+
+    if (state.count === 0 || now - state.firstClickAt > 2000) {
+      state.count = 1;
+      state.firstClickAt = now;
+      if (state.timer) clearTimeout(state.timer);
+      state.timer = setTimeout(() => {
+        state.count = 0;
+        state.firstClickAt = 0;
+        state.timer = null;
+      }, 2000);
+      handleLinkClick(e, 'home');
+      return;
+    }
+
+    state.count += 1;
+
+    if (state.count >= 3) {
+      e.preventDefault();
+      if (state.timer) {
+        clearTimeout(state.timer);
+        state.timer = null;
+      }
+      state.count = 0;
+      state.firstClickAt = 0;
+      window.location.assign('/admin/login');
+      return;
+    }
+
+    handleLinkClick(e, 'home');
+  };
+
   const openWhatsAppEnquiry = () => {
     window.open(getGeneralWhatsAppUrl(), '_blank', 'noopener,noreferrer');
   };
@@ -40,7 +83,7 @@ export default function Navbar() {
         {/* Brand Logo & Name */}
         <a 
           href="#home" 
-          onClick={(e) => handleLinkClick(e, 'home')} 
+          onClick={handleLogoClick} 
           className="brand-link" 
           aria-label="SR Bio Aqua Products Home"
         >

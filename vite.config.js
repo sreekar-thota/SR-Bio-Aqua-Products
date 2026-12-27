@@ -2,12 +2,34 @@ import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import { fileURLToPath } from 'url';
 import path from 'path';
+import { handleApiRequest } from './server/apiHandler.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+function srBioInvoiceApiPlugin() {
+  const attach = (middlewares) => {
+    middlewares.use(async (req, res, next) => {
+      if (req.url && req.url.startsWith('/api/')) {
+        const handled = await handleApiRequest(req, res);
+        if (handled) return;
+      }
+      next();
+    });
+  };
+  return {
+    name: 'sr-bio-invoice-api',
+    configureServer(server) {
+      attach(server.middlewares);
+    },
+    configurePreviewServer(server) {
+      attach(server.middlewares);
+    }
+  };
+}
+
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), srBioInvoiceApiPlugin()],
   resolve: {
     dedupe: ['react', 'react-dom'],
     alias: {

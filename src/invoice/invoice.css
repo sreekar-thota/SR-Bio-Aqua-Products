@@ -1,0 +1,592 @@
+@font-face {
+  font-family: 'InvoiceRoboto';
+  src: url('../assets/fonts/Roboto-Regular.ttf') format('truetype');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'InvoiceRoboto';
+  src: url('../assets/fonts/Roboto-Medium.ttf') format('truetype');
+  font-weight: 500;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'InvoiceRoboto';
+  src: url('../assets/fonts/Roboto-Bold.ttf') format('truetype');
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+/* Exact A4 replica matching reference PDF (594.96 x 841.92 pt) */
+.srb-invoice-pages {
+  display: flex;
+  flex-direction: column;
+  gap: 16pt;
+  align-items: center;
+}
+
+.srb-inv-page {
+  width: 594.96pt;
+  min-height: 841.92pt;
+  height: 841.92pt;
+  background-color: #ffffff;
+  color: #000000;
+  font-family: 'InvoiceRoboto', 'Roboto', Arial, sans-serif;
+  position: relative;
+  padding: 0 29.602pt 0 29.992pt;
+  box-sizing: border-box;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  text-align: left;
+  line-height: 1.15;
+  -webkit-font-smoothing: antialiased;
+}
+
+.srb-inv-page *,
+.srb-inv-page *::before,
+.srb-inv-page *::after {
+  box-sizing: border-box;
+  font-family: 'InvoiceRoboto', 'Roboto', Arial, sans-serif;
+}
+
+/* Top title bar */
+.srb-inv-topbar {
+  height: 36.366pt;
+  display: flex;
+  align-items: flex-start;
+  padding-top: 13.872pt;
+  position: relative;
+  flex-shrink: 0;
+}
+
+.srb-inv-doc-title {
+  font-size: 9.913pt;
+  font-weight: 700;
+  color: #000000;
+  line-height: 15pt;
+  margin-left: -1.66pt;
+  margin-right: 7.77pt;
+  letter-spacing: 0;
+}
+
+.srb-inv-copy-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 15pt;
+  padding: 0 3.5pt;
+  border: 0.75pt solid #868597;
+  font-size: 9.913pt;
+  font-weight: 700;
+  color: #868597;
+  line-height: 1;
+}
+
+.srb-inv-page-num {
+  margin-left: auto;
+  font-size: 8pt;
+  color: #868597;
+  line-height: 15pt;
+}
+
+/* Company header + invoice meta */
+.srb-inv-header-box {
+  width: 535.366pt;
+  height: 88.103pt;
+  border: 0.75pt solid #000000;
+  display: grid;
+  grid-template-columns: 267.683pt 1fr;
+  flex-shrink: 0;
+}
+
+.srb-inv-company-col {
+  border-right: 0.75pt solid #000000;
+  display: flex;
+  padding: 8.623pt 6pt 4pt 8.248pt;
+  gap: 11.48pt;
+}
+
+.srb-inv-logo {
+  width: 59.985pt;
+  height: 65.233pt;
+  object-fit: contain;
+  flex-shrink: 0;
+  display: block;
+}
+
+.srb-inv-company-text {
+  font-size: 8.998pt;
+  line-height: 10.497pt;
+  color: #000000;
+  min-width: 0;
+}
+
+.srb-inv-company-name {
+  font-size: 11.997pt;
+  font-weight: 700;
+  color: #407400;
+  line-height: 13pt;
+  margin-bottom: 1.5pt;
+  margin-top: -2pt;
+}
+
+.srb-inv-company-line {
+  font-size: 8.998pt;
+  line-height: 10.497pt;
+  white-space: nowrap;
+}
+
+.srb-inv-company-grid {
+  display: grid;
+  grid-template-columns: 109.75pt 1fr;
+  margin-top: 3pt;
+  line-height: 10.497pt;
+}
+
+.srb-inv-bold-lbl {
+  font-weight: 700;
+  font-size: 8.998pt;
+}
+
+.srb-inv-bold-inline {
+  font-weight: 700;
+}
+
+.srb-inv-meta-col {
+  display: flex;
+  flex-direction: column;
+}
+
+.srb-inv-meta-top {
+  height: 45.738pt;
+  border-bottom: 0.75pt solid #000000;
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  align-items: center;
+  padding-top: 1pt;
+}
+
+.srb-inv-meta-cell {
+  text-align: center;
+}
+
+.srb-inv-meta-label {
+  font-size: 8.998pt;
+  font-weight: 700;
+  color: #000000;
+  line-height: 10.5pt;
+}
+
+.srb-inv-meta-value {
+  font-size: 8.998pt;
+  font-weight: 400;
+  color: #000000;
+  line-height: 10.5pt;
+}
+
+.srb-inv-meta-bottom {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  padding-left: 5.35pt;
+}
+
+/* Party box: Bill To / Ship To */
+.srb-inv-party-box {
+  width: 535.366pt;
+  height: 95.226pt;
+  border-left: 0.75pt solid #000000;
+  border-right: 0.75pt solid #000000;
+  display: grid;
+  grid-template-columns: 267.683pt 1fr;
+  flex-shrink: 0;
+}
+
+.srb-inv-party-col {
+  padding: 6.5pt 6pt 5pt 5.5pt;
+  font-size: 8.248pt;
+  line-height: 10.497pt;
+  overflow: hidden;
+}
+
+.srb-inv-party-col:first-child {
+  border-right: 0.75pt solid #000000;
+}
+
+.srb-inv-party-heading {
+  font-size: 8.495pt;
+  font-weight: 700;
+  margin-bottom: 4.5pt;
+}
+
+.srb-inv-party-name {
+  font-size: 8.998pt;
+  font-weight: 700;
+  margin-bottom: 4pt;
+}
+
+.srb-inv-party-addr-row {
+  display: flex;
+  gap: 4.2pt;
+  line-height: 10.497pt;
+  margin-bottom: 1.5pt;
+}
+
+.srb-inv-party-addr-label {
+  flex-shrink: 0;
+}
+
+.srb-inv-party-addr-val {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.srb-inv-party-line {
+  line-height: 12pt;
+}
+
+.srb-inv-party-mob {
+  display: flex;
+  gap: 10pt;
+}
+
+.srb-inv-party-gstin {
+  font-size: 8pt;
+}
+
+/* Main items table */
+.srb-inv-items-table {
+  width: 535.366pt;
+  border-collapse: collapse;
+  table-layout: fixed;
+  border: 0.75pt solid #000000;
+  flex: 1;
+  max-height: 344.164pt;
+}
+
+.srb-inv-items-table th {
+  height: 22.494pt;
+  background-color: #dff0ca;
+  border: 0.75pt solid #000000;
+  font-size: 8.495pt;
+  font-weight: 700;
+  text-align: center;
+  vertical-align: middle;
+  padding: 0 3pt;
+  color: #000000;
+}
+
+.srb-inv-items-table td {
+  border-left: 0.75pt solid #000000;
+  border-right: 0.75pt solid #000000;
+  vertical-align: top;
+  font-size: 8.248pt;
+  color: #000000;
+}
+
+.srb-inv-item-row td {
+  padding: 5.2pt 5.2pt 3.5pt;
+  height: 29.992pt;
+}
+
+.srb-inv-item-name {
+  font-size: 8.248pt;
+  line-height: 9.75pt;
+  word-break: break-word;
+}
+
+.srb-inv-item-desc {
+  font-size: 7.498pt;
+  line-height: 9pt;
+  color: #000000;
+}
+
+.srb-inv-tax-pct {
+  font-size: 7.498pt;
+  line-height: 8.5pt;
+}
+
+.srb-inv-spacer-row td {
+  height: 100%;
+  padding: 0;
+}
+
+.srb-inv-total-row td {
+  height: 21.744pt;
+  background-color: #dff0ca;
+  border: 0.75pt solid #000000;
+  font-size: 8.495pt;
+  font-weight: 700;
+  vertical-align: middle;
+  padding: 0 5.2pt;
+}
+
+.srb-inv-received-row td {
+  height: 21.745pt;
+  background-color: #ffffff;
+  border: 0.75pt solid #000000;
+  font-size: 8.495pt;
+  font-weight: 700;
+  vertical-align: middle;
+  padding: 0 5.2pt;
+}
+
+.srb-c-left { text-align: left; }
+.srb-c-center { text-align: center; }
+.srb-c-right { text-align: right; }
+
+.srb-inv-continued {
+  text-align: right;
+  font-size: 8pt;
+  color: #868597;
+  padding-top: 6pt;
+}
+
+/* HSN/SAC Summary table */
+.srb-inv-hsn-table {
+  width: 535.366pt;
+  border-collapse: collapse;
+  table-layout: fixed;
+  margin-top: 5.998pt;
+  border: 0.75pt solid #000000;
+  flex-shrink: 0;
+}
+
+.srb-inv-hsn-table th {
+  background-color: #dff0ca;
+  border: 0.75pt solid #000000;
+  font-size: 8.495pt;
+  font-weight: 700;
+  text-align: center;
+  vertical-align: middle;
+  padding: 0;
+  height: 23.994pt;
+}
+
+.srb-inv-hsn-table th.srb-inv-hsn-group {
+  height: 11.997pt;
+}
+
+.srb-inv-hsn-table th.srb-inv-hsn-sub {
+  height: 11.997pt;
+}
+
+.srb-inv-hsn-table td {
+  border: 0.75pt solid #000000;
+  height: 14.247pt;
+  font-size: 8.998pt;
+  padding: 0 5.4pt;
+  vertical-align: middle;
+}
+
+.srb-inv-hsn-table td.srb-hsn-small {
+  font-size: 8.495pt;
+  padding: 0 3pt;
+}
+
+/* Total Amount in words */
+.srb-inv-words-box {
+  width: 535.366pt;
+  height: 29.993pt;
+  border: 0.75pt solid #000000;
+  margin-top: 5.624pt;
+  padding: 4pt 5.5pt;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  flex-shrink: 0;
+}
+
+.srb-inv-box-title {
+  font-size: 8.998pt;
+  font-weight: 700;
+  color: #000000;
+  line-height: 10.5pt;
+}
+
+.srb-inv-words-val {
+  font-size: 8.248pt;
+  color: #000000;
+  line-height: 10pt;
+}
+
+/* Bank Details & QR Code */
+.srb-inv-bank-box {
+  width: 535.366pt;
+  height: 68.232pt;
+  border-left: 0.75pt solid #000000;
+  border-right: 0.75pt solid #000000;
+  border-bottom: 0.75pt solid #000000;
+  display: grid;
+  grid-template-columns: 267.683pt 1fr;
+  flex-shrink: 0;
+}
+
+.srb-inv-bank-col {
+  border-right: 0.75pt solid #000000;
+  padding: 4pt 5.5pt;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+}
+
+.srb-inv-bank-row {
+  display: grid;
+  grid-template-columns: 80pt 1fr;
+  font-size: 8.248pt;
+  line-height: 10.5pt;
+}
+
+.srb-inv-qr-col {
+  padding: 4pt 5.25pt 4pt 2.6pt;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+}
+
+.srb-inv-qr-text {
+  display: flex;
+  flex-direction: column;
+}
+
+.srb-inv-upi-label {
+  font-size: 8.248pt;
+  margin-top: 6pt;
+  line-height: 9.75pt;
+}
+
+.srb-inv-upi-id {
+  font-size: 8.248pt;
+  line-height: 10pt;
+}
+
+.srb-inv-pay-logos {
+  width: 114.722pt;
+  height: 7.498pt;
+  object-fit: contain;
+  margin-top: 6.8pt;
+  display: block;
+}
+
+.srb-inv-qr-img {
+  width: 50.987pt;
+  height: 50.987pt;
+  object-fit: contain;
+  display: block;
+  margin-top: 1.5pt;
+}
+
+/* Terms & Conditions / Authorised Signatory */
+.srb-inv-terms-box {
+  width: 535.366pt;
+  height: 85.479pt;
+  border-left: 0.75pt solid #000000;
+  border-right: 0.75pt solid #000000;
+  border-bottom: 0.75pt solid #000000;
+  display: grid;
+  grid-template-columns: 267.683pt 1fr;
+  flex-shrink: 0;
+}
+
+.srb-inv-terms-col {
+  border-right: 0.75pt solid #000000;
+  padding: 4pt 5.5pt 2pt;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  font-size: 8.248pt;
+  line-height: 9.748pt;
+}
+
+.srb-inv-terms-lines {
+  margin-top: 2pt;
+}
+
+.srb-inv-term-spacer {
+  height: 9.748pt;
+}
+
+.srb-inv-footer-note {
+  font-size: 8.248pt;
+  line-height: 9.748pt;
+}
+
+.srb-inv-sign-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding-top: 32pt;
+  font-size: 8.248pt;
+  line-height: 9.748pt;
+  text-align: center;
+}
+
+/* Print Styles: Pure A4 output with zero admin chrome */
+@page {
+  size: A4 portrait;
+  margin: 0;
+}
+
+@media print {
+  html, body {
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  .admin-shell-sidebar,
+  .admin-shell-topbar,
+  .admin-no-print,
+  .preview-toolbar,
+  .intro-screen-overlay {
+    display: none !important;
+  }
+
+  .admin-shell,
+  .admin-shell-main,
+  .admin-shell-content,
+  .preview-stage {
+    display: block !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+    border: none !important;
+    box-shadow: none !important;
+    overflow: visible !important;
+    width: auto !important;
+    height: auto !important;
+    max-width: none !important;
+  }
+
+  .preview-scale-wrap {
+    transform: none !important;
+    width: 594.96pt !important;
+    height: auto !important;
+    margin: 0 !important;
+  }
+
+  .srb-invoice-pages {
+    gap: 0 !important;
+  }
+
+  .srb-inv-page {
+    box-shadow: none !important;
+    margin: 0 !important;
+    page-break-after: always;
+    break-after: page;
+  }
+
+  .srb-inv-page:last-child {
+    page-break-after: auto;
+    break-after: auto;
+  }
+}
