@@ -1,0 +1,337 @@
+-- ============================================================================
+-- SR Bio Aqua Products — Neon PostgreSQL Schema (Step 4)
+-- Aligned with existing application structures in src/invoice/defaults.js,
+-- src/invoice/calculations.js, server/storage.js, and server/apiHandler.js.
+--
+-- Rules:
+--   - UUID primary keys for all business records.
+--   - NUMERIC types for monetary values, quantities, rates, and taxes.
+--   - Unique invoice numbers across ALL statuses (draft, final, cancelled);
+--     cancelled invoice numbers are preserved and never reused.
+--   - Historical snapshots for customer, line item, and company settings data
+--     so finalized invoices remain immutable when master records change.
+--   - PDF files are NOT stored in PostgreSQL (generated client-side).
+-- ============================================================================
+
+CREATE EXTENSION IF NOT EXISTS pgcrypto;
+
+-- Shared trigger function to maintain updated_at timestamps automatically
+CREATE OR REPLACE FUNCTION set_updated_at()
+RETURNS TRIGGER AS $$
+BEGIN
+  NEW.updated_at = now();
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+-- ----------------------------------------------------------------------------
+-- 1. company_settings (single-row configuration table)
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS company_settings (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  singleton_key TEXT NOT NULL UNIQUE DEFAULT 'default' CHECK (singleton_key = 'default'),
+
+  company_name TEXT NOT NULL CHECK (length(trim(company_name)) > 0),
+  address_line1 TEXT NOT NULL DEFAULT '',
+  address_line2 TEXT NOT NULL DEFAULT '',
+  state TEXT NOT NULL DEFAULT 'Andhra Pradesh',
+  gstin TEXT NOT NULL DEFAULT '',
+  mobile TEXT NOT NULL DEFAULT '',
+  email TEXT NOT NULL DEFAULT '',
+  website TEXT NOT NULL DEFAULT '',
+
+  bank_account_holder TEXT NOT NULL DEFAULT '',
+  bank_ifsc TEXT NOT NULL DEFAULT '',
+  bank_account_no TEXT NOT NULL DEFAULT '',
+  bank_name TEXT NOT NULL DEFAULT '',
+
+  upi_id TEXT NOT NULL DEFAULT '',
+  upi_payee_name TEXT NOT NULL DEFAULT '',
+  upi_mobile TEXT NOT NULL DEFAULT '',
+
+  doc_title TEXT NOT NULL DEFAULT 'TAX INVOICE',
+  copy_label TEXT NOT NULL DEFAULT 'ORIGINAL FOR RECIPIENT',
+  terms_and_conditions TEXT NOT NULL DEFAULT '',
+  footer_note TEXT NOT NULL DEFAULT '',
+  signatory_line1 TEXT NOT NULL DEFAULT '',
+  signatory_line2 TEXT NOT NULL DEFAULT '',
+
+  next_invoice_number INTEGER NOT NULL DEFAULT 1 CHECK (next_invoice_number >= 1),
+  invoice_prefix TEXT NOT NULL DEFAULT '',
+  default_due_days INTEGER NOT NULL DEFAULT 10 CHECK (default_due_days >= 0),
+  default_place_of_supply TEXT NOT NULL DEFAULT 'Andhra Pradesh',
+
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+DROP TRIGGER IF EXISTS trg_company_settings_updated_at ON company_settings;
+CREATE TRIGGER trg_company_settings_updated_at
+  BEFORE UPDATE ON company_settings
+  FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+-- ----------------------------------------------------------------------------
+-- 2. customers
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS customers (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  name TEXT NOT NULL CHECK (length(trim(name)) > 0),
+  address TEXT NOT NULL DEFAULT '',
+  place_of_supply TEXT NOT NULL DEFAULT 'Andhra Pradesh',
+  mobile TEXT NOT NULL DEFAULT '',
+  gstin TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_customers_name_lower ON customers (lower(trim(name)));
+CREATE INDEX IF NOT EXISTS idx_customers_mobile ON customers (mobile);
+
+DROP TRIGGER IF EXISTS trg_customers_updated_at ON customers;
+CREATE TRIGGER trg_customers_updated_at
+  BEFORE UPDATE ON customers
+  FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+-- ----------------------------------------------------------------------------
+-- 3. products (invoice builder product presets; separate from public catalogue)
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS products (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  catalog_key TEXT UNIQUE,
+  name TEXT NOT NULL CHECK (length(trim(name)) > 0),
+  description TEXT NOT NULL DEFAULT '',
+  hsn TEXT NOT NULL DEFAULT '',
+  unit TEXT NOT NULL DEFAULT 'KGS' CHECK (length(trim(unit)) > 0),
+  rate NUMERIC(14, 2) CHECK (rate IS NULL OR rate >= 0),
+  tax_rate NUMERIC(5, 2) NOT NULL DEFAULT 0 CHECK (tax_rate >= 0 AND tax_rate <= 100),
+  active BOOLEAN NOT NULL DEFAULT true,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_products_name_lower ON products (lower(trim(name)));
+CREATE INDEX IF NOT EXISTS idx_products_active ON products (active);
+
+DROP TRIGGER IF EXISTS trg_products_updated_at ON products;
+CREATE TRIGGER trg_products_updated_at
+  BEFORE UPDATE ON products
+  FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+-- ----------------------------------------------------------------------------
+-- 4. invoices (with immutable historical party & company settings snapshots)
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS invoices (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  invoice_number TEXT NOT NULL CHECK (length(trim(invoice_number)) > 0),
+  invoice_number_normalized TEXT GENERATED ALWAYS AS (lower(trim(invoice_number))) STORED,
+
+  -- Unique across draft, final, AND cancelled invoices — cancelled numbers are never reused
+  CONSTRAINT uq_invoices_number_normalized UNIQUE (invoice_number_normalized),
+
+  -- Optional reference to live customer record; ON DELETE SET NULL preserves invoice history
+  customer_id UUID REFERENCES customers(id) ON DELETE SET NULL,
+
+  invoice_date DATE NOT NULL,
+  due_date DATE,
+  vehicle_number TEXT NOT NULL DEFAULT '',
+
+  -- Historical Bill To / Ship To snapshots (unaffected by later customer edits)
+  bill_to_name TEXT NOT NULL CHECK (length(trim(bill_to_name)) > 0),
+  bill_to_address TEXT NOT NULL DEFAULT '',
+  bill_to_place_of_supply TEXT NOT NULL DEFAULT 'Andhra Pradesh',
+  bill_to_mobile TEXT NOT NULL DEFAULT '',
+  bill_to_gstin TEXT NOT NULL DEFAULT '',
+
+  ship_to_same_as_bill BOOLEAN NOT NULL DEFAULT true,
+  ship_to_name TEXT NOT NULL DEFAULT '',
+  ship_to_address TEXT NOT NULL DEFAULT '',
+
+  -- Exact NUMERIC monetary & quantity totals
+  total_quantity NUMERIC(16, 3) NOT NULL DEFAULT 0 CHECK (total_quantity >= 0),
+  total_quantity_display TEXT NOT NULL DEFAULT '0',
+  total_taxable NUMERIC(16, 2) NOT NULL DEFAULT 0 CHECK (total_taxable >= 0),
+  total_tax NUMERIC(16, 2) NOT NULL DEFAULT 0 CHECK (total_tax >= 0),
+  grand_total NUMERIC(16, 2) NOT NULL DEFAULT 0 CHECK (grand_total >= 0),
+  received_amount NUMERIC(16, 2) NOT NULL DEFAULT 0 CHECK (received_amount >= 0),
+  balance_due NUMERIC(16, 2) NOT NULL DEFAULT 0,
+
+  -- Lifecycle & payment validation
+  status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'final', 'cancelled')),
+  payment_status TEXT NOT NULL DEFAULT 'Zero' CHECK (payment_status IN ('Zero', 'Unpaid', 'Partial', 'Paid')),
+  is_inter_state BOOLEAN NOT NULL DEFAULT false,
+  requires_statutory_review BOOLEAN NOT NULL DEFAULT false,
+
+  -- Frozen company/bank/terms snapshot at finalization time (no PDF binary stored)
+  settings_snapshot JSONB,
+
+  finalized_at TIMESTAMPTZ,
+  cancelled_at TIMESTAMPTZ,
+  cancellation_reason TEXT NOT NULL DEFAULT '',
+
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+
+  CONSTRAINT chk_invoices_cancelled_meta CHECK (
+    status <> 'cancelled' OR (cancelled_at IS NOT NULL AND length(trim(cancellation_reason)) > 0)
+  )
+);
+
+CREATE INDEX IF NOT EXISTS idx_invoices_invoice_date ON invoices (invoice_date DESC);
+CREATE INDEX IF NOT EXISTS idx_invoices_status ON invoices (status);
+CREATE INDEX IF NOT EXISTS idx_invoices_payment_status ON invoices (payment_status);
+CREATE INDEX IF NOT EXISTS idx_invoices_bill_to_name_lower ON invoices (lower(trim(bill_to_name)));
+CREATE INDEX IF NOT EXISTS idx_invoices_customer_id ON invoices (customer_id);
+
+DROP TRIGGER IF EXISTS trg_invoices_updated_at ON invoices;
+CREATE TRIGGER trg_invoices_updated_at
+  BEFORE UPDATE ON invoices
+  FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+-- ----------------------------------------------------------------------------
+-- 5. invoice_items (separate normalized line items preserving row order & snapshots)
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS invoice_items (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  invoice_id UUID NOT NULL REFERENCES invoices(id) ON DELETE RESTRICT,
+  product_id UUID REFERENCES products(id) ON DELETE SET NULL,
+  sort_order INTEGER NOT NULL CHECK (sort_order >= 0),
+
+  -- Historical line-item snapshot (unaffected by later product edits/price changes)
+  name TEXT NOT NULL CHECK (length(trim(name)) > 0),
+  description TEXT NOT NULL DEFAULT '',
+  hsn TEXT NOT NULL DEFAULT '',
+  quantity NUMERIC(16, 3) NOT NULL DEFAULT 0 CHECK (quantity >= 0),
+  unit TEXT NOT NULL DEFAULT 'KGS' CHECK (length(trim(unit)) > 0),
+  rate NUMERIC(16, 2) NOT NULL DEFAULT 0 CHECK (rate >= 0),
+  tax_rate NUMERIC(5, 2) NOT NULL DEFAULT 0 CHECK (tax_rate >= 0 AND tax_rate <= 100),
+
+  taxable_value NUMERIC(16, 2) NOT NULL DEFAULT 0 CHECK (taxable_value >= 0),
+  tax_amount NUMERIC(16, 2) NOT NULL DEFAULT 0 CHECK (tax_amount >= 0),
+  cgst_rate NUMERIC(5, 2) NOT NULL DEFAULT 0 CHECK (cgst_rate >= 0),
+  cgst_amount NUMERIC(16, 2) NOT NULL DEFAULT 0 CHECK (cgst_amount >= 0),
+  sgst_rate NUMERIC(5, 2) NOT NULL DEFAULT 0 CHECK (sgst_rate >= 0),
+  sgst_amount NUMERIC(16, 2) NOT NULL DEFAULT 0 CHECK (sgst_amount >= 0),
+  igst_rate NUMERIC(5, 2) NOT NULL DEFAULT 0 CHECK (igst_rate >= 0),
+  igst_amount NUMERIC(16, 2) NOT NULL DEFAULT 0 CHECK (igst_amount >= 0),
+  amount NUMERIC(16, 2) NOT NULL DEFAULT 0 CHECK (amount >= 0),
+
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+
+  CONSTRAINT uq_invoice_items_order UNIQUE (invoice_id, sort_order)
+);
+
+CREATE INDEX IF NOT EXISTS idx_invoice_items_invoice_id ON invoice_items (invoice_id, sort_order);
+CREATE INDEX IF NOT EXISTS idx_invoice_items_product_id ON invoice_items (product_id);
+
+DROP TRIGGER IF EXISTS trg_invoice_items_updated_at ON invoice_items;
+CREATE TRIGGER trg_invoice_items_updated_at
+  BEFORE UPDATE ON invoice_items
+  FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+-- ----------------------------------------------------------------------------
+-- 6. payments (append-only payment history log matching server/apiHandler.js)
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS payments (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  invoice_id UUID NOT NULL REFERENCES invoices(id) ON DELETE RESTRICT,
+  invoice_number TEXT NOT NULL CHECK (length(trim(invoice_number)) > 0),
+  customer_name TEXT NOT NULL CHECK (length(trim(customer_name)) > 0),
+
+  -- amount is the delta change applied to received_amount (matches existing app behavior)
+  amount NUMERIC(16, 2) NOT NULL,
+  previous_total_received NUMERIC(16, 2) NOT NULL DEFAULT 0 CHECK (previous_total_received >= 0),
+  new_total_received NUMERIC(16, 2) NOT NULL DEFAULT 0 CHECK (new_total_received >= 0),
+
+  mode TEXT NOT NULL DEFAULT 'Direct',
+  reference TEXT NOT NULL DEFAULT '',
+  note TEXT NOT NULL DEFAULT '',
+  recorded_by TEXT NOT NULL DEFAULT 'admin',
+  recorded_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_payments_invoice_id ON payments (invoice_id);
+CREATE INDEX IF NOT EXISTS idx_payments_recorded_at ON payments (recorded_at DESC);
+
+DROP TRIGGER IF EXISTS trg_payments_updated_at ON payments;
+CREATE TRIGGER trg_payments_updated_at
+  BEFORE UPDATE ON payments
+  FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+-- ----------------------------------------------------------------------------
+-- 7. share_tokens (cryptographically random expiring/revocable share links)
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS share_tokens (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  token TEXT NOT NULL UNIQUE CHECK (length(token) >= 16),
+  invoice_id UUID NOT NULL REFERENCES invoices(id) ON DELETE RESTRICT,
+  expires_at TIMESTAMPTZ,
+  revoked BOOLEAN NOT NULL DEFAULT false,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_share_tokens_invoice_id ON share_tokens (invoice_id);
+CREATE INDEX IF NOT EXISTS idx_share_tokens_active ON share_tokens (token) WHERE revoked = false;
+
+DROP TRIGGER IF EXISTS trg_share_tokens_updated_at ON share_tokens;
+CREATE TRIGGER trg_share_tokens_updated_at
+  BEFORE UPDATE ON share_tokens
+  FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+-- ----------------------------------------------------------------------------
+-- 8. audit_log (administrative audit trail)
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS audit_log (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  actor TEXT NOT NULL DEFAULT 'admin',
+  action TEXT NOT NULL CHECK (length(trim(action)) > 0),
+  entity_type TEXT NOT NULL CHECK (length(trim(entity_type)) > 0),
+  entity_id TEXT NOT NULL CHECK (length(trim(entity_id)) > 0),
+  details TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_audit_log_at ON audit_log (at DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_log_entity ON audit_log (entity_type, entity_id);
+
+DROP TRIGGER IF EXISTS trg_audit_log_updated_at ON audit_log;
+CREATE TRIGGER trg_audit_log_updated_at
+  BEFORE UPDATE ON audit_log
+  FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+-- ----------------------------------------------------------------------------
+-- 9. auth_rate_limits (persistent, cross-instance login rate limiting)
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS auth_rate_limits (
+  rate_key TEXT PRIMARY KEY CHECK (length(rate_key) = 64),
+  attempt_count INTEGER NOT NULL DEFAULT 1 CHECK (attempt_count >= 1),
+  window_reset_at TIMESTAMPTZ NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_auth_rate_limits_reset_at
+  ON auth_rate_limits (window_reset_at);
+
+DROP TRIGGER IF EXISTS trg_auth_rate_limits_updated_at ON auth_rate_limits;
+CREATE TRIGGER trg_auth_rate_limits_updated_at
+  BEFORE UPDATE ON auth_rate_limits
+  FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+-- ----------------------------------------------------------------------------
+-- 10. revoked_sessions (persistent, cross-instance logout / token revocation)
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS revoked_sessions (
+  jti_hash TEXT PRIMARY KEY CHECK (length(jti_hash) = 64),
+  expires_at TIMESTAMPTZ NOT NULL,
+  revoked_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_revoked_sessions_expires_at
+  ON revoked_sessions (expires_at);
