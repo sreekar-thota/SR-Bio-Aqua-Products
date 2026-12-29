@@ -214,7 +214,25 @@ function mapAuditRow(row) {
   };
 }
 
+function parseNonNegativeFinite(raw, fieldLabel, { allowEmpty = true } = {}) {
+  if (raw === '' || raw === null || raw === undefined) {
+    if (allowEmpty) return 0;
+    throw makeAppError(400, `${fieldLabel} is required.`);
+  }
+  const n = Number(raw);
+  if (!Number.isFinite(n)) {
+    throw makeAppError(400, `${fieldLabel} must be a valid finite number.`);
+  }
+  if (n < 0) {
+    throw makeAppError(400, `${fieldLabel} cannot be negative.`);
+  }
+  return n;
+}
+
 function buildSanitizedInvoice(raw, settings) {
+  const status = raw?.status === 'final' ? 'final' : 'draft';
+  const isFinal = status === 'final';
+
   const billTo = {
     name: String(raw?.billTo?.name || '').trim(),
     address: String(raw?.billTo?.address || '').trim(),
@@ -232,31 +250,58 @@ function buildSanitizedInvoice(raw, settings) {
 
   const items = Array.isArray(raw?.items)
     ? raw.items
-        .map((it) => ({
-          name: String(it?.name || '').trim(),
-          description: String(it?.description || '').trim(),
-          hsn: String(it?.hsn || '').trim(),
-          quantity: Math.max(0, Number(it?.quantity) || 0),
-          unit: String(it?.unit || 'KGS').trim().toUpperCase(),
-          rate: Math.max(0, Number(it?.rate) || 0),
-          taxRate: Math.min(100, Math.max(0, Number(it?.taxRate) || 0))
-        }))
-        .filter((it) => it.name.length > 0)
+        .map((it, idx) => {
+          const name = String(it?.name || '').trim();
+          if (!name) return null;
+          const rowNo = idx + 1;
+          const hsn = String(it?.hsn ?? '').trim();
+          const quantity = parseNonNegativeFinite(it?.quantity, `Quantity for item #${rowNo} (${name})`);
+          const rate = parseNonNegativeFinite(it?.rate, `Rate for item #${rowNo} (${name})`);
+          const taxRate = parseNonNegativeFinite(it?.taxRate, `Tax rate for item #${rowNo} (${name})`);
+          if (taxRate > 100) {
+            throw makeAppError(400, `Tax rate for item #${rowNo} (${name}) cannot exceed 100%.`);
+          }
+          if (isFinal) {
+            if (!hsn) {
+              throw makeAppError(400, `HSN code is required for item #${rowNo} (${name}) before finalizing.`);
+            }
+            if (quantity <= 0) {
+              throw makeAppError(400, `Quantity must be greater than zero for item #${rowNo} (${name}) before finalizing.`);
+            }
+          }
+          return {
+            name,
+            description: String(it?.description || '').trim(),
+            hsn,
+            quantity,
+            unit: String(it?.unit || 'KGS').trim().toUpperCase(),
+            rate,
+            taxRate
+          };
+        })
+        .filter(Boolean)
     : [];
 
   const rawInvNo = String(raw?.invoiceNumber ?? '').trim();
   const invoiceDate = String(raw?.invoiceDate || '').trim() || new Date().toISOString().slice(0, 10);
   const dueDate = String(raw?.dueDate || '').trim() || null;
   const vehicleNumber = String(raw?.vehicleNumber || '').trim().toUpperCase();
-  const receivedAmount = new Decimal(Math.max(0, Number(raw?.receivedAmount) || 0))
+  const rawReceived = parseNonNegativeFinite(raw?.receivedAmount, 'Received amount');
+  const receivedAmount = new Decimal(rawReceived)
     .toDecimalPlaces(2, Decimal.ROUND_HALF_UP)
     .toNumber();
-  const status = raw?.status === 'final' ? 'final' : 'draft';
 
   const calc = calculateInvoice(
     { billTo, items, receivedAmount },
     settings.state || 'Andhra Pradesh'
   );
+
+  if (isFinal && new Decimal(receivedAmount).gt(new Decimal(calc.grandTotal))) {
+    throw makeAppError(
+      400,
+      `Received amount (₹ ${receivedAmount}) cannot exceed the grand total (₹ ${calc.grandTotal}).`
+    );
+  }
 
   return {
     invoiceNumber: rawInvNo,
@@ -1140,8 +1185,14 @@ export async function recordPayment(id, body, actor) {
 
     const prevDec = new Decimal(inv.received_amount || 0).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
     const nextDec = new Decimal(parsedInput).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
-    const deltaDec = nextDec.minus(prevDec).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
     const grandDec = new Decimal(inv.grand_total || 0).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+    if (nextDec.gt(grandDec)) {
+      throw makeAppError(
+        400,
+        `Received amount (₹ ${nextDec.toString()}) cannot exceed the grand total (₹ ${grandDec.toString()}).`
+      );
+    }
+    const deltaDec = nextDec.minus(prevDec).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
     const balanceDec = grandDec.minus(nextDec).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
 
     let paymentStatus = 'Unpaid';

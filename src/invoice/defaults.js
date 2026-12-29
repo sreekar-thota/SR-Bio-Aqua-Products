@@ -96,15 +96,15 @@ export const TAX_RATE_OPTIONS = [
 
 /**
  * Product catalog options mapped from the existing SR Bio Aqua Products catalog.
- * HSN and taxRate are intentionally blank/configurable defaults — business owner must confirm
- * the statutory HSN code and GST rate per transaction.
+ * Confirmed HSN code 23099090 applies to these five default products.
+ * Unrelated or newly added products do not inherit this HSN automatically.
  */
 export const INVOICE_PRODUCT_PRESETS = [
   {
     catalogId: 'sr-minwin',
     name: 'SR MINWIN',
     description: 'Minerals',
-    defaultHsn: '',
+    defaultHsn: '23099090',
     defaultUnit: 'KGS',
     defaultTaxRate: 0
   },
@@ -112,7 +112,7 @@ export const INVOICE_PRODUCT_PRESETS = [
     catalogId: 'aqua-proby',
     name: 'AQUA PROBY+',
     description: 'Probiotics',
-    defaultHsn: '',
+    defaultHsn: '23099090',
     defaultUnit: 'KGS',
     defaultTaxRate: 0
   },
@@ -120,7 +120,7 @@ export const INVOICE_PRODUCT_PRESETS = [
     catalogId: 'zeolite-gold-plus',
     name: 'ZEOLITE Gold Plus',
     description: 'Water Quality Management',
-    defaultHsn: '',
+    defaultHsn: '23099090',
     defaultUnit: 'KGS',
     defaultTaxRate: 0
   },
@@ -128,7 +128,7 @@ export const INVOICE_PRODUCT_PRESETS = [
     catalogId: 'oxy-tab',
     name: 'AQUA Oxy Tab',
     description: 'Oxygen Supplement Tablets',
-    defaultHsn: '',
+    defaultHsn: '23099090',
     defaultUnit: 'KGS',
     defaultTaxRate: 0
   },
@@ -136,7 +136,7 @@ export const INVOICE_PRODUCT_PRESETS = [
     catalogId: 'oxy-granules',
     name: 'Oxy Granules',
     description: 'Granular Oxygen Supplement',
-    defaultHsn: '',
+    defaultHsn: '23099090',
     defaultUnit: 'KGS',
     defaultTaxRate: 0
   }

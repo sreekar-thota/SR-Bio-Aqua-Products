@@ -207,10 +207,22 @@ export async function generateInvoicePdfBytes(invoice, settings, assets) {
   }));
 
   // Compute extra HSN rows beyond 1 to know if single page still fits cleanly
-  const extraHsnRows = Math.max(0, calc.hsnSummary.length - 1);
+  const hsnRowCount = Math.max(1, calc.hsnSummary.length);
+  const extraHsnRows = Math.max(0, hsnRowCount - 1);
   const singlePageBodyCapacity = spec.itemsTable.bodyY1 - spec.itemsTable.bodyY0; // 277.431 pt
   const totalItemsHeight = measuredItems.reduce((sum, m) => sum + m.height, 0);
-  const fitsOnSinglePage = totalItemsHeight <= singlePageBodyCapacity && extraHsnRows <= 2;
+  // Reference bottom block stops at y=797.8 pt (44.12 pt bottom margin); allow shrinking up to y=820 pt before spilling to continuation page
+  const maxAllowedTermsBottom = pageH - 22;
+  const maxYShiftOnPage = maxAllowedTermsBottom - spec.termsBox.y1; // ~22.12 pt
+  const extraHsnHeight = extraHsnRows * spec.hsnTable.dataRowHeight;
+  const minBodyNeeded = Math.max(totalItemsHeight, 120);
+  // If extra HSN rows exceed the spare bottom margin, shrink items body by the overflow so nothing ever overlaps or clips
+  const bodyShrinkForHsn = Math.max(0, extraHsnHeight - maxYShiftOnPage);
+  const maxSinglePageBody = singlePageBodyCapacity - bodyShrinkForHsn;
+  const fitsOnSinglePage =
+    totalItemsHeight <= maxSinglePageBody &&
+    (extraHsnHeight <= maxYShiftOnPage || totalItemsHeight <= maxSinglePageBody) &&
+    minBodyNeeded <= maxSinglePageBody;
 
   // Paginate items
   const pagesData = [];
@@ -218,12 +230,13 @@ export async function generateInvoicePdfBytes(invoice, settings, assets) {
     pagesData.push({
       items: measuredItems,
       isLastPage: true,
-      bodyHeight: singlePageBodyCapacity
+      bodyHeight: extraHsnRows === 0 ? singlePageBodyCapacity : Math.max(totalItemsHeight, Math.min(singlePageBodyCapacity, maxSinglePageBody)),
+      isStandardLayout: extraHsnRows === 0
     });
   } else {
-    // Controlled pagination: first page uses up to ~480pt for items, continuation pages up to ~480pt,
-    // ensuring last page has room for summary blocks (270pt + extra HSN rows).
-    const maxBodyWithSummary = singlePageBodyCapacity - extraHsnRows * spec.hsnTable.dataRowHeight;
+    // Controlled pagination: first/middle pages use up to ~500pt for items;
+    // final page reserves enough height for ALL HSN rows + Words + Bank + Terms + Signatory.
+    const maxBodyWithSummary = Math.max(60, singlePageBodyCapacity - Math.max(0, extraHsnHeight - maxYShiftOnPage));
     const maxBodyWithoutSummary = 500;
     let remaining = [...measuredItems];
     while (remaining.length > 0) {
@@ -232,7 +245,8 @@ export async function generateInvoicePdfBytes(invoice, settings, assets) {
         pagesData.push({
           items: remaining,
           isLastPage: true,
-          bodyHeight: Math.max(singlePageBodyCapacity - extraHsnRows * spec.hsnTable.dataRowHeight, remHeight)
+          bodyHeight: Math.max(remHeight, Math.min(maxBodyWithSummary, singlePageBodyCapacity - extraHsnHeight)),
+          isStandardLayout: false
         });
         remaining = [];
       } else {
@@ -252,20 +266,27 @@ export async function generateInvoicePdfBytes(invoice, settings, assets) {
         pagesData.push({
           items: chunk,
           isLastPage: false,
-          bodyHeight: acc
+          bodyHeight: acc,
+          isStandardLayout: false
         });
         if (remaining.length === 0) {
-          // Summary needs its own final page
+          // Summary needs its own final continuation page so nothing overlaps or gets truncated
           pagesData.push({
             items: [],
             isLastPage: true,
-            bodyHeight: 40
+            bodyHeight: 24,
+            isStandardLayout: false
           });
         }
       }
     }
     if (pagesData.length === 0) {
-      pagesData.push({ items: [], isLastPage: true, bodyHeight: singlePageBodyCapacity });
+      pagesData.push({
+        items: [],
+        isLastPage: true,
+        bodyHeight: Math.max(24, singlePageBodyCapacity - extraHsnHeight),
+        isStandardLayout: extraHsnRows === 0
+      });
     }
   }
 
@@ -306,26 +327,72 @@ export async function generateInvoicePdfBytes(invoice, settings, assets) {
       });
     }
 
-    // Company info (left column)
-    drawText(page, settings?.companyName || 'SR Bio Aqua Products', hb.companyX, 50.237, fontBold, 11.997, colBrandGreen);
-    drawText(page, settings?.addressLine1 || '', hb.companyX, 62.984, fontReg, 8.998, colBlack);
-    drawText(page, settings?.addressLine2 || '', hb.companyX, 73.482, fontReg, 8.998, colBlack);
+    // Company info (left column) — exact reference coordinates for standard 2-line addresses;
+    // safe wrapping & compact scaling when a longer custom address is configured so nothing overlaps
+    // logo, invoice meta, GSTIN, Mobile, Email, or website.
+    const companyMaxW = spec.midX - hb.companyX - 6; // ~181.2 pt
+    const compNameText = settings?.companyName || 'SR Bio Aqua Products';
+    let compNameSize = 11.997;
+    if (fontBold.widthOfTextAtSize(compNameText, compNameSize) > companyMaxW) {
+      compNameSize = Math.max(8.5, (compNameSize * companyMaxW) / fontBold.widthOfTextAtSize(compNameText, compNameSize));
+    }
+    drawText(page, compNameText, hb.companyX, 50.237, fontBold, compNameSize, colBrandGreen);
+
+    const addrRaw = [settings?.addressLine1 || '', settings?.addressLine2 || ''].filter(Boolean);
+    let addrFontSize = 8.998;
+    let addrLines = addrRaw.flatMap((line) => wrapText(line, fontReg, addrFontSize, companyMaxW));
+    if (addrLines.length > 2) {
+      // Try slightly tighter size so up to 3 lines fit cleanly above GSTIN (y=86.978) without overlap
+      addrFontSize = 7.4;
+      addrLines = addrRaw.flatMap((line) => wrapText(line, fontReg, addrFontSize, companyMaxW));
+      if (addrLines.length > 3) {
+        addrFontSize = 6.6;
+        addrLines = addrRaw.flatMap((line) => wrapText(line, fontReg, addrFontSize, companyMaxW));
+      }
+    }
+    if (addrLines.length <= 2) {
+      if (addrLines[0]) drawText(page, addrLines[0], hb.companyX, 62.984, fontReg, addrFontSize, colBlack);
+      if (addrLines[1]) drawText(page, addrLines[1], hb.companyX, 73.482, fontReg, addrFontSize, colBlack);
+    } else {
+      const addrTop = 57.4;
+      const addrBottom = 75.8;
+      const maxVisible = Math.min(addrLines.length, 4);
+      const step = maxVisible > 1 ? (addrBottom - addrTop) / (maxVisible - 1) : 0;
+      for (let i = 0; i < maxVisible; i++) {
+        drawText(page, addrLines[i], hb.companyX, addrTop + i * step, fontReg, addrFontSize, colBlack);
+      }
+    }
 
     drawText(page, 'GSTIN:', hb.companyX, 86.978, fontBold, 8.998, colBlack);
     drawText(page, settings?.gstin || '', hb.companyX, 97.476, fontReg, 8.998, colBlack);
 
     drawText(page, 'Mobile:', hb.mobileX, 86.978, fontBold, 8.998, colBlack);
-    drawText(page, settings?.mobile || '', hb.mobileX, 97.476, fontReg, 8.998, colBlack);
+    const mobileMaxW = spec.midX - hb.mobileX - 4;
+    const mobileStr = String(settings?.mobile || '');
+    const mobileSize = mobileStr && fontReg.widthOfTextAtSize(mobileStr, 8.998) > mobileMaxW
+      ? Math.max(7.0, (8.998 * mobileMaxW) / fontReg.widthOfTextAtSize(mobileStr, 8.998))
+      : 8.998;
+    drawText(page, mobileStr, hb.mobileX, 97.476, fontReg, mobileSize, colBlack);
 
     const emailLabel = 'Email:';
     drawText(page, emailLabel, hb.companyX, 107.973, fontBold, 8.998, colBlack);
     const emailLabelW = fontBold.widthOfTextAtSize(emailLabel, 8.998);
-    drawText(page, ` ${settings?.email || ''}`, hb.companyX + emailLabelW, 107.973, fontReg, 8.998, colBlack);
+    const emailVal = ` ${settings?.email || ''}`;
+    const emailMaxW = companyMaxW - emailLabelW;
+    const emailSize = emailVal.trim() && fontReg.widthOfTextAtSize(emailVal, 8.998) > emailMaxW
+      ? Math.max(7.0, (8.998 * emailMaxW) / fontReg.widthOfTextAtSize(emailVal, 8.998))
+      : 8.998;
+    drawText(page, emailVal, hb.companyX + emailLabelW, 107.973, fontReg, emailSize, colBlack);
 
     const wwwLabel = 'www:\u00A0\u00A0';
     drawText(page, wwwLabel, hb.companyX, 118.47, fontBold, 8.998, colBlack);
     const wwwLabelW = fontBold.widthOfTextAtSize(wwwLabel, 8.998);
-    drawText(page, settings?.website || '', hb.companyX + wwwLabelW, 118.47, fontReg, 8.998, colBlack);
+    const wwwVal = String(settings?.website || '');
+    const wwwMaxW = companyMaxW - wwwLabelW;
+    const wwwSize = wwwVal && fontReg.widthOfTextAtSize(wwwVal, 8.998) > wwwMaxW
+      ? Math.max(7.0, (8.998 * wwwMaxW) / fontReg.widthOfTextAtSize(wwwVal, 8.998))
+      : 8.998;
+    drawText(page, wwwVal, hb.companyX + wwwLabelW, 118.47, fontReg, wwwSize, colBlack);
 
     // Invoice meta (right column)
     const invNoStr = `${settings?.invoicePrefix || ''}${invoice?.invoiceNumber ?? ''}`;
@@ -334,9 +401,23 @@ export async function generateInvoicePdfBytes(invoice, settings, assets) {
       invoiceDate: formatInvoiceDate(invoice?.invoiceDate || ''),
       dueDate: formatInvoiceDate(invoice?.dueDate || '')
     };
+    const metaMaxW = 82; // Each of 3 meta columns spans ~88.5 pt; keep safe margin from midX and neighbor cols
     for (const col of hb.metaCols) {
       drawTextCenter(page, col.label, col.centerX, 56.986, fontBold, 8.998, colBlack);
-      drawTextCenter(page, metaValues[col.key], col.centerX, 67.483, fontReg, 8.998, colBlack);
+      const valStr = String(metaValues[col.key] || '');
+      let mSize = 8.998;
+      if (valStr && fontReg.widthOfTextAtSize(valStr, mSize) > metaMaxW) {
+        const fitted = (mSize * metaMaxW) / fontReg.widthOfTextAtSize(valStr, mSize);
+        if (fitted >= 6.2) {
+          drawTextCenter(page, valStr, col.centerX, 67.483, fontReg, fitted, colBlack);
+        } else {
+          const lines = wrapText(valStr, fontReg, 6.2, metaMaxW);
+          drawTextCenter(page, lines[0] || '', col.centerX, 65.2, fontReg, 6.2, colBlack);
+          if (lines[1]) drawTextCenter(page, lines.slice(1).join(''), col.centerX, 72.2, fontReg, 6.2, colBlack);
+        }
+      } else {
+        drawTextCenter(page, valStr, col.centerX, 67.483, fontReg, mSize, colBlack);
+      }
     }
 
     drawText(page, 'Vehicle No.', 308.958, 101.225, fontBold, 8.998, colBlack);
@@ -355,12 +436,14 @@ export async function generateInvoicePdfBytes(invoice, settings, assets) {
 
     drawText(page, 'Address:', pb.billX, 164.209, fontReg, 8.248, colBlack);
     const billAddrLines = wrapText(billTo.address || '', fontReg, 8.248, pb.billMaxRight - pb.billAddressValueX);
+    const billMaxAddrLines = billAddrLines.length > 3 ? 3 : billAddrLines.length;
+    const billAddrStep = billAddrLines.length > 3 ? 9.2 : 10.497;
     let billY = 164.209;
-    for (const line of billAddrLines.slice(0, 3)) {
-      drawText(page, line, pb.billAddressValueX, billY, fontReg, 8.248, colBlack);
-      billY += 10.497;
+    for (const line of billAddrLines.slice(0, billMaxAddrLines)) {
+      drawText(page, line, pb.billAddressValueX, billY, fontReg, billAddrLines.length > 3 ? 7.6 : 8.248, colBlack);
+      billY += billAddrStep;
     }
-    const posY = Math.max(197.201, billY + 1.5);
+    const posY = Math.min(197.201, Math.max(197.201, billY + 1.5));
     const posLabel = 'Place of Supply:';
     drawText(page, posLabel, pb.billX, posY, fontReg, 8.248, colBlack);
     drawText(page, billTo.placeOfSupply || '', pb.billX + fontReg.widthOfTextAtSize(posLabel, 8.248) + 4.25, posY, fontReg, 8.248, colBlack);
@@ -371,10 +454,19 @@ export async function generateInvoicePdfBytes(invoice, settings, assets) {
       drawText(page, billTo.gstin, pb.billX + fontReg.widthOfTextAtSize('GSTIN:', 8.248) + 6, mobY, fontReg, 8.248, colBlack);
     } else if (billTo.mobile) {
       const mLabel = 'Mobile:';
+      const mLabelW = fontReg.widthOfTextAtSize(mLabel, 8.248);
+      const mValX = pb.billX + mLabelW + 6.3;
       drawText(page, mLabel, pb.billX, mobY, fontReg, 8.248, colBlack);
-      drawText(page, billTo.mobile, pb.billX + fontReg.widthOfTextAtSize(mLabel, 8.248) + 6.3, mobY, fontReg, 8.248, colBlack);
+      drawText(page, billTo.mobile, mValX, mobY, fontReg, 8.248, colBlack);
       if (billTo.gstin) {
-        drawText(page, `GSTIN: ${billTo.gstin}`, pb.billX + 105, mobY, fontReg, 8.248, colBlack);
+        const mobileEndX = mValX + fontReg.widthOfTextAtSize(String(billTo.mobile), 8.248);
+        const gstinX = Math.max(pb.billX + 105, mobileEndX + 10);
+        const gstinText = `GSTIN: ${billTo.gstin}`;
+        const availW = pb.billMaxRight - gstinX;
+        const gSize = availW > 30 && fontReg.widthOfTextAtSize(gstinText, 8.248) > availW
+          ? Math.max(6.8, (8.248 * availW) / fontReg.widthOfTextAtSize(gstinText, 8.248))
+          : 8.248;
+        drawText(page, gstinText, gstinX, mobY, fontReg, gSize, colBlack);
       }
     }
 
@@ -385,9 +477,11 @@ export async function generateInvoicePdfBytes(invoice, settings, assets) {
     drawText(page, 'Address:', pb.shipX, 164.209, fontReg, 8.248, colBlack);
     const shipAddrLines = wrapText(shipTo.address || '', fontReg, 8.248, pb.shipMaxRight - pb.shipAddressValueX);
     let shipY = 164.209;
-    for (const line of shipAddrLines.slice(0, 4)) {
-      drawText(page, line, pb.shipAddressValueX, shipY, fontReg, 8.248, colBlack);
-      shipY += 10.497;
+    const shipFontSize = shipAddrLines.length > 4 ? 7.4 : 8.248;
+    const shipStep = shipAddrLines.length > 4 ? 9.2 : 10.497;
+    for (const line of shipAddrLines.slice(0, 5)) {
+      drawText(page, line, pb.shipAddressValueX, shipY, fontReg, shipFontSize, colBlack);
+      shipY += shipStep;
     }
   };
 
@@ -401,10 +495,8 @@ export async function generateInvoicePdfBytes(invoice, settings, assets) {
     const cols = it.cols;
     const anc = it.anchors;
 
-    // Header fill & borders
-    for (const col of cols) {
-      fillRect(page, col.x0, it.headerY0, col.x1, it.headerY1, colHeaderGreen);
-    }
+    // Continuous header background fill (#DFF0CA) drawn behind borders & text (zero white seams)
+    fillRect(page, spec.left, it.headerY0, spec.right, it.headerY1, colHeaderGreen);
     hLine(page, spec.left, spec.right, it.headerY0, colBlack, bw);
     hLine(page, spec.left, spec.right, it.headerY1, colBlack, bw);
 
@@ -470,17 +562,17 @@ export async function generateInvoicePdfBytes(invoice, settings, assets) {
       continue;
     }
 
-    // Shift summary slightly if multi-page extra HSN rows exist (zero shift on standard single-page invoice)
-    const isStandardY = bodyY1 <= it.bodyY1 + 0.01 && extraHsnRows === 0;
+    // Shift summary cleanly when extra HSN rows or continuation pages occur (0 shift on standard single-page invoice)
+    const isStandardY = Boolean(pData.isStandardLayout) && bodyY1 <= it.bodyY1 + 0.01 && extraHsnRows === 0;
     const totalY0 = isStandardY ? it.totalY0 : bodyY1 + bw;
     const totalY1 = totalY0 + 21.744;
     const recvY0 = totalY1;
     const recvY1 = recvY0 + 21.745;
 
-    // TOTAL row
-    for (const col of cols) {
-      fillRect(page, col.x0, totalY0, col.x1, totalY1, colHeaderGreen);
-    }
+    // TOTAL row — single continuous #DFF0CA background fill across the entire row (incl. empty cells)
+    fillRect(page, spec.left, totalY0, spec.right, totalY1, colHeaderGreen);
+    // RECEIVED AMOUNT row explicitly white
+    fillRect(page, spec.left, recvY0, spec.right, recvY1, colWhite);
     for (const vx of vXs) {
       vLine(page, vx, totalY0, recvY1 + bw, colBlack, bw);
     }
@@ -514,10 +606,8 @@ export async function generateInvoicePdfBytes(invoice, settings, assets) {
     }];
     const hDataY1 = hHdrY1 + bw + hRows.length * ht.dataRowHeight;
 
-    // Header fills
-    for (const c of ht.cols) {
-      fillRect(page, c.x0, hY0, c.x1, hHdrY1, colHeaderGreen);
-    }
+    // Continuous HSN/SAC header fill (#DFF0CA) drawn behind borders & text (zero white seams)
+    fillRect(page, spec.left, hY0, spec.right, hHdrY1, colHeaderGreen);
 
     // Header borders
     hLine(page, spec.left, spec.right, hY0, colBlack, bw);
@@ -600,6 +690,7 @@ export async function generateInvoicePdfBytes(invoice, settings, assets) {
     hLine(page, spec.midX + bw, spec.right, bb.y1 + yShift, colBlack, bw);
 
     drawText(page, 'Bank Details', bb.labelX, 656.086 + yShift, fontBold, 8.998, colBlack);
+    const bankValMaxW = spec.midX - bb.valueX - 6; // ~175.4 pt
     const bankRows = [
       ['Name:', settings?.bankAccountHolder || '', 668.832],
       ['IFSC Code:', settings?.bankIfsc || '', 681.579],
@@ -608,7 +699,21 @@ export async function generateInvoicePdfBytes(invoice, settings, assets) {
     ];
     for (const [label, val, baseY] of bankRows) {
       drawText(page, label, bb.labelX, baseY + yShift, fontReg, 8.248, colBlack);
-      drawText(page, val, bb.valueX, baseY + yShift, fontReg, 8.248, colBlack);
+      const valStr = String(val || '');
+      let vSize = 8.248;
+      if (valStr && fontReg.widthOfTextAtSize(valStr, vSize) > bankValMaxW) {
+        const wrapped = wrapText(valStr, fontReg, 7.0, bankValMaxW);
+        if (wrapped.length === 1) {
+          vSize = 7.0;
+          drawText(page, wrapped[0], bb.valueX, baseY + yShift, fontReg, vSize, colBlack);
+        } else {
+          // Two compact lines centered cleanly around the row baseline without overlapping neighbor rows
+          drawText(page, wrapped[0], bb.valueX, baseY + yShift - 3.0, fontReg, 6.4, colBlack);
+          drawText(page, wrapped.slice(1).join(' '), bb.valueX, baseY + yShift + 3.4, fontReg, 6.4, colBlack);
+        }
+      } else {
+        drawText(page, valStr, bb.valueX, baseY + yShift, fontReg, vSize, colBlack);
+      }
     }
 
     drawText(page, 'Payment QR Code', bb.qrColX, 656.086 + yShift, fontBold, 8.998, colBlack);

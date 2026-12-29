@@ -238,6 +238,55 @@ export default function InvoiceEditorPage({ invoiceId, onNavigate }) {
       return;
     }
 
+    // Validate numeric inputs on both drafts and finalized invoices
+    const rawRecv = invoice.receivedAmount === '' || invoice.receivedAmount === null || invoice.receivedAmount === undefined
+      ? 0
+      : Number(invoice.receivedAmount);
+    if (!Number.isFinite(rawRecv) || rawRecv < 0) {
+      setFeedback({ type: 'error', text: 'Received amount must be a valid non-negative number.' });
+      return;
+    }
+
+    for (let i = 0; i < validItems.length; i++) {
+      const it = validItems[i];
+      const q = it.quantity === '' || it.quantity === null || it.quantity === undefined ? 0 : Number(it.quantity);
+      const r = it.rate === '' || it.rate === null || it.rate === undefined ? 0 : Number(it.rate);
+      const t = it.taxRate === '' || it.taxRate === null || it.taxRate === undefined ? 0 : Number(it.taxRate);
+      if (!Number.isFinite(q) || q < 0) {
+        setFeedback({ type: 'error', text: `Quantity for item #${i + 1} (${it.name}) must be a valid non-negative number.` });
+        return;
+      }
+      if (!Number.isFinite(r) || r < 0) {
+        setFeedback({ type: 'error', text: `Rate for item #${i + 1} (${it.name}) must be a valid non-negative number.` });
+        return;
+      }
+      if (!Number.isFinite(t) || t < 0 || t > 100) {
+        setFeedback({ type: 'error', text: `Tax rate for item #${i + 1} (${it.name}) must be between 0% and 100%.` });
+        return;
+      }
+      if (targetStatus === 'final') {
+        if (!String(it.hsn || '').trim()) {
+          setFeedback({ type: 'error', text: `HSN code is required for item #${i + 1} (${it.name}) before finalizing.` });
+          return;
+        }
+        if (q <= 0) {
+          setFeedback({ type: 'error', text: `Quantity must be greater than zero for item #${i + 1} (${it.name}) before finalizing.` });
+          return;
+        }
+      }
+    }
+
+    if (targetStatus === 'final') {
+      const finalCalc = calculateInvoice({ ...invoice, items: validItems, receivedAmount: rawRecv }, effectiveSettings.state || 'Andhra Pradesh');
+      if (rawRecv > finalCalc.grandTotal) {
+        setFeedback({
+          type: 'error',
+          text: `Received amount (${formatIndianCurrency(rawRecv)}) cannot exceed the grand total (${formatIndianCurrency(finalCalc.grandTotal)}).`
+        });
+        return;
+      }
+    }
+
     if (
       targetStatus === 'final' &&
       !window.confirm(
@@ -278,8 +327,20 @@ export default function InvoiceEditorPage({ invoiceId, onNavigate }) {
   };
 
   const handleRecordPayment = async () => {
+    const amt = Number(paymentInput);
+    if (!Number.isFinite(amt) || amt < 0) {
+      setFeedback({ type: 'error', text: 'Received amount must be a valid non-negative number.' });
+      return;
+    }
+    if (amt > calc.grandTotal) {
+      setFeedback({
+        type: 'error',
+        text: `Received amount (${formatIndianCurrency(amt)}) cannot exceed the grand total (${formatIndianCurrency(calc.grandTotal)}).`
+      });
+      return;
+    }
     try {
-      const res = await adminApi.recordPayment(invoice.id, Number(paymentInput) || 0);
+      const res = await adminApi.recordPayment(invoice.id, amt);
       setInvoice(res.invoice);
       const refreshed = await adminApi.getInvoice(invoice.id);
       setHistory(refreshed.history || []);
