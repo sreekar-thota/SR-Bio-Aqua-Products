@@ -33,6 +33,7 @@ import {
   undoLastAddStock,
   updateLowStockThreshold,
   listStockMovements,
+  deleteStockMovement,
   listInvoices,
   getInvoiceDetail,
   createInvoice,
@@ -576,6 +577,14 @@ export async function handleApiRequest(req, res) {
         offset: url.searchParams.get('offset') || 0
       });
       sendJson(res, 200, data);
+      return true;
+    }
+
+    const movDelMatch = pathname.match(/^\/api\/admin\/stock\/movements\/([A-Za-z0-9-]+)$/);
+    if (movDelMatch && method === 'DELETE') {
+      const body = await readJsonBody(req);
+      const result = await deleteStockMovement(movDelMatch[1], body, actor);
+      sendJson(res, 200, result);
       return true;
     }
 

@@ -8,6 +8,7 @@ Decimal.set({ precision: 20, rounding: Decimal.ROUND_HALF_UP });
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/;
 const DECIMAL_3_RE = /^\d+(\.\d{1,3})?$/;
+const SIGNED_DECIMAL_3_RE = /^-?\d+(\.\d{1,3})?$/;
 const IDEM_KEY_RE = /^[A-Za-z0-9:._-]{8,160}$/;
 const NUMERIC_16_3_MAX = new Decimal('9999999999999.999');
 const VALID_MOVEMENT_TYPES = new Set([
@@ -18,6 +19,12 @@ const VALID_MOVEMENT_TYPES = new Set([
   'GOODS_RETURN_RESTORE',
   'ADJUSTMENT_IN',
   'ADJUSTMENT_OUT'
+]);
+const DELETABLE_MOVEMENT_TYPES = new Set([
+  'STOCK_IN',
+  'ADJUSTMENT_IN',
+  'ADJUSTMENT_OUT',
+  'STOCK_ADD_REVERSAL'
 ]);
 
 function getStockStatus(stockQty, lowStockThreshold) {
@@ -46,6 +53,24 @@ function parseStrictKgDecimal(raw, label, { allowZero = false } = {}) {
   }
   if (!allowZero && dec.lte(0)) {
     throw makeAppError(400, `${label} must be greater than zero.`);
+  }
+  return dec.toDecimalPlaces(3);
+}
+
+function parseStrictSignedKgDecimal(raw, label) {
+  if (raw === '' || raw === null || raw === undefined) {
+    throw makeAppError(400, `${label} is required.`);
+  }
+  const str = typeof raw === 'number' ? (Number.isFinite(raw) ? raw.toString() : 'INVALID') : String(raw).trim();
+  if (!SIGNED_DECIMAL_3_RE.test(str)) {
+    throw makeAppError(
+      400,
+      `${label} must be a valid number with at most 3 decimal places (e.g. -5.000 or 10.500).`
+    );
+  }
+  const dec = new Decimal(str);
+  if (!dec.isFinite() || dec.abs().gt(NUMERIC_16_3_MAX)) {
+    throw makeAppError(400, `${label} exceeds the supported numeric limit.`);
   }
   return dec.toDecimalPlaces(3);
 }
@@ -212,8 +237,15 @@ function mapStockMovementRow(row) {
   const deltaDec = new Decimal(row.quantity_delta).toDecimalPlaces(3);
   const prevDec = new Decimal(row.previous_balance).toDecimalPlaces(3);
   const nextDec = new Decimal(row.new_balance).toDecimalPlaces(3);
-  return {
+  const hasEligibilityCtx =
+    row.current_stock !== undefined &&
+    row.current_stock !== null &&
+    row.product_latest_seq !== undefined &&
+    row.product_latest_seq !== null;
+
+  const base = {
     id: row.id,
+    ledgerSeq: row.ledger_seq !== undefined && row.ledger_seq !== null ? Number(row.ledger_seq) : null,
     productId: row.product_id,
     productName: row.product_name || '',
     catalogKey: row.catalog_key || null,
@@ -236,6 +268,37 @@ function mapStockMovementRow(row) {
     idempotencyKey: row.idempotency_key,
     createdAt: toIsoString(row.created_at)
   };
+
+  if (hasEligibilityCtx) {
+    const currentDec = new Decimal(row.current_stock).toDecimalPlaces(3);
+    const projectedDec = currentDec.minus(deltaDec).toDecimalPlaces(3);
+    const isLatest = String(row.ledger_seq) === String(row.product_latest_seq);
+    let canDelete = false;
+    let deleteBlockReason = '';
+
+    if (!DELETABLE_MOVEMENT_TYPES.has(row.movement_type)) {
+      deleteBlockReason = `Invoice-linked ${row.movement_type} movements cannot be deleted individually.`;
+    } else if (row.invoice_id) {
+      deleteBlockReason = 'Movements linked to an invoice cannot be deleted individually.';
+    } else if (Boolean(row.is_reversed)) {
+      deleteBlockReason = 'Referenced by a Stock Add Reversal. Delete the reversal first if eligible.';
+    } else if (!isLatest) {
+      deleteBlockReason = 'Only the latest movement for this product can be permanently deleted (LIFO).';
+    } else if (!currentDec.eq(nextDec)) {
+      deleteBlockReason = 'Current product stock does not match this movement balance. Refresh and inspect.';
+    } else {
+      canDelete = true;
+    }
+
+    base.currentStock = num(currentDec.toFixed(3), 0);
+    base.currentStockDisplay = currentDec.toFixed(3);
+    base.projectedStockAfterDeletion = num(projectedDec.toFixed(3), 0);
+    base.projectedStockAfterDeletionDisplay = projectedDec.toFixed(3);
+    base.canDelete = canDelete;
+    base.deleteBlockReason = deleteBlockReason;
+  }
+
+  return base;
 }
 
 function mapInvoiceItemRow(row) {
@@ -1108,7 +1171,7 @@ async function fetchLastReversibleStockInByProduct(client = null) {
      AND r.movement_type = 'STOCK_ADD_REVERSAL'
     WHERE m.movement_type = 'STOCK_IN'
       AND r.id IS NULL
-    ORDER BY m.product_id, m.created_at DESC, m.id DESC
+    ORDER BY m.product_id, m.ledger_seq DESC
   `;
   const rows = client ? (await client.query(sqlText)).rows : await query(sqlText);
   const map = new Map();
@@ -1169,7 +1232,14 @@ export async function undoLastAddStock(body, actor) {
     }
 
     const replay = await checkIdempotencyTx(client, idempotencyKey, operationType, requestHash);
-    if (replay) return { ...replay, replayed: true };
+    if (replay) {
+      await assertMovementNotDeletedTx(
+        client,
+        replay.movement?.id,
+        'This reversal movement was permanently deleted and cannot be replayed or resurrected.'
+      );
+      return { ...replay, replayed: true };
+    }
 
     const targetRes = await client.query(
       `SELECT * FROM stock_movements WHERE id = $1 LIMIT 1`,
@@ -1208,7 +1278,7 @@ export async function undoLastAddStock(body, actor) {
        WHERE m.product_id = $1
          AND m.movement_type = 'STOCK_IN'
          AND r.id IS NULL
-       ORDER BY m.created_at DESC, m.id DESC
+       ORDER BY m.ledger_seq DESC
        LIMIT 1`,
       [productId]
     );
@@ -1236,7 +1306,7 @@ export async function undoLastAddStock(body, actor) {
       [nextDec.toFixed(3), productId]
     );
 
-    const revMovKey = `rev:${target.id}`;
+    const revMovKey = idempotencyKey;
     let movRow;
     try {
       const movRes = await client.query(
@@ -1303,6 +1373,20 @@ export async function undoLastAddStock(body, actor) {
   });
 }
 
+async function assertMovementNotDeletedTx(client, movementId, errorMessage) {
+  if (!movementId) return;
+  const delRes = await client.query(
+    `SELECT 1 FROM deleted_stock_movements WHERE movement_id = $1 LIMIT 1`,
+    [movementId]
+  );
+  if (delRes.rows.length > 0) {
+    throw makeAppError(
+      409,
+      errorMessage || 'This stock movement was permanently deleted and cannot be replayed or resurrected.'
+    );
+  }
+}
+
 async function checkIdempotencyTx(client, idempotencyKey, operationType, requestHash) {
   const res = await client.query(
     `SELECT operation_type, request_hash, result_summary
@@ -1349,7 +1433,14 @@ export async function addStock(body, actor) {
     }
 
     const replay = await checkIdempotencyTx(client, idempotencyKey, operationType, requestHash);
-    if (replay) return { ...replay, replayed: true };
+    if (replay) {
+      await assertMovementNotDeletedTx(
+        client,
+        replay.movement?.id,
+        'This stock movement was permanently deleted and cannot be replayed or resurrected.'
+      );
+      return { ...replay, replayed: true };
+    }
 
     const prod = prodRes.rows[0];
     const prevDec = new Decimal(prod.stock_qty ?? 0).toDecimalPlaces(3);
@@ -1441,7 +1532,14 @@ export async function adjustStock(body, actor) {
     }
 
     const replay = await checkIdempotencyTx(client, idempotencyKey, operationType, requestHash);
-    if (replay) return { ...replay, replayed: true };
+    if (replay) {
+      await assertMovementNotDeletedTx(
+        client,
+        replay.movement?.id,
+        'This stock movement was permanently deleted and cannot be replayed or resurrected.'
+      );
+      return { ...replay, replayed: true };
+    }
 
     const prod = prodRes.rows[0];
     const prevDec = new Decimal(prod.stock_qty ?? 0).toDecimalPlaces(3);
@@ -1602,6 +1700,8 @@ export async function listStockMovements({
        m.*,
        p.name AS product_name,
        p.catalog_key,
+       p.stock_qty AS current_stock,
+       (SELECT MAX(m2.ledger_seq) FROM stock_movements m2 WHERE m2.product_id = m.product_id) AS product_latest_seq,
        ii.state AS invoice_identity_state,
        (rev.id IS NOT NULL) AS is_reversed
      FROM stock_movements m
@@ -1611,7 +1711,7 @@ export async function listStockMovements({
        ON rev.reversed_movement_id = m.id
       AND rev.movement_type = 'STOCK_ADD_REVERSAL'
      ${whereSql}
-     ORDER BY m.created_at DESC, m.id DESC
+     ORDER BY m.ledger_seq DESC
      LIMIT $${pIdx++} OFFSET $${pIdx++}`,
     [...params, safeLimit, safeOffset]
   );
@@ -1622,6 +1722,61 @@ export async function listStockMovements({
     limit: safeLimit,
     offset: safeOffset
   };
+}
+
+export async function deleteStockMovement(id, body, actor) {
+  const movementId = String(id || '').trim();
+  if (!isValidUuid(movementId)) {
+    throw makeAppError(404, 'Stock movement not found.');
+  }
+  const reason = String(body?.reason || '').trim();
+  if (!reason) {
+    throw makeAppError(400, 'A deletion reason is mandatory.');
+  }
+  if (reason.length > 500) {
+    throw makeAppError(400, 'Deletion reason cannot exceed 500 characters.');
+  }
+  if (body?.confirmPermanentDelete !== true || body?.confirmEligibleRecord !== true) {
+    throw makeAppError(
+      400,
+      'You must confirm permanent deletion and verify that this record is erroneous/test-only and not required for statutory retention.'
+    );
+  }
+  const expectedCurrentDec = parseStrictSignedKgDecimal(
+    body?.expectedCurrentStock,
+    'expectedCurrentStock'
+  );
+  const expectedProjectedDec = parseStrictSignedKgDecimal(
+    body?.expectedProjectedStock,
+    'expectedProjectedStock'
+  );
+  const idempotencyKey = parseIdempotencyKey(body?.idempotencyKey);
+
+  return withStockRetryTx(async (client) => {
+    try {
+      const res = await client.query(
+        `SELECT public.delete_eligible_stock_movement(
+          $1::uuid, $2::text, $3::text, $4::text, $5::boolean, $6::numeric, $7::numeric
+        ) AS result`,
+        [
+          movementId,
+          reason,
+          String(actor || 'admin').trim() || 'admin',
+          idempotencyKey,
+          true,
+          expectedCurrentDec.toFixed(3),
+          expectedProjectedDec.toFixed(3)
+        ]
+      );
+      return res.rows[0].result;
+    } catch (err) {
+      const m = String(err?.message || '').match(/^ERR_(\d{3}):\s*(.+)$/);
+      if (m) {
+        throw makeAppError(Number(m[1]), m[2]);
+      }
+      throw err;
+    }
+  });
 }
 
 // ----------------------------------------------------------------------------

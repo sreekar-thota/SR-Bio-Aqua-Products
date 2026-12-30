@@ -592,8 +592,11 @@ $$ LANGUAGE plpgsql;
 -- ----------------------------------------------------------------------------
 -- 11. stock_movements (immutable append-only stock movement ledger)
 -- ----------------------------------------------------------------------------
+CREATE SEQUENCE IF NOT EXISTS public.stock_movements_ledger_seq_seq AS BIGINT START WITH 1 INCREMENT BY 1;
+
 CREATE TABLE IF NOT EXISTS stock_movements (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  ledger_seq BIGINT NOT NULL DEFAULT nextval('public.stock_movements_ledger_seq_seq'),
   product_id UUID NOT NULL REFERENCES products(id) ON DELETE RESTRICT,
   invoice_id UUID REFERENCES invoice_identities(invoice_id) ON DELETE RESTRICT,
   invoice_number TEXT NOT NULL DEFAULT '',
@@ -651,6 +654,12 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_stock_movements_reversed_movement
   ON stock_movements (reversed_movement_id)
   WHERE movement_type = 'STOCK_ADD_REVERSAL';
 
+CREATE UNIQUE INDEX IF NOT EXISTS uq_stock_movements_ledger_seq
+  ON stock_movements (ledger_seq);
+
+CREATE INDEX IF NOT EXISTS idx_stock_movements_product_seq
+  ON stock_movements (product_id, ledger_seq DESC);
+
 CREATE INDEX IF NOT EXISTS idx_stock_movements_product_created
   ON stock_movements (product_id, created_at DESC);
 
@@ -685,10 +694,53 @@ CREATE TABLE IF NOT EXISTS stock_idempotency (
     'INVOICE_FINALIZE',
     'INVOICE_CANCEL_RESTORE',
     'GOODS_RETURN_RESTORE',
-    'INVOICE_DELETE'
+    'INVOICE_DELETE',
+    'STOCK_MOVEMENT_DELETE'
   )),
   request_hash TEXT NOT NULL CHECK (length(request_hash) = 64),
   result_summary JSONB NOT NULL,
   actor TEXT NOT NULL CHECK (length(trim(actor)) > 0),
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- ----------------------------------------------------------------------------
+-- 13. deleted_stock_movements (append-only tombstone table for Phase 11)
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS public.deleted_stock_movements (
+  movement_id UUID PRIMARY KEY,
+  product_id UUID NOT NULL REFERENCES public.products(id) ON DELETE RESTRICT,
+  movement_type TEXT NOT NULL CHECK (movement_type IN (
+    'STOCK_IN',
+    'ADJUSTMENT_IN',
+    'ADJUSTMENT_OUT',
+    'STOCK_ADD_REVERSAL'
+  )),
+  quantity_delta NUMERIC(16, 3) NOT NULL CHECK (quantity_delta <> 0),
+  previous_balance NUMERIC(16, 3) NOT NULL,
+  new_balance NUMERIC(16, 3) NOT NULL,
+  original_ledger_seq BIGINT NOT NULL,
+  original_created_at TIMESTAMPTZ NOT NULL,
+  original_idempotency_key TEXT NOT NULL UNIQUE CHECK (length(btrim(original_idempotency_key)) BETWEEN 8 AND 160),
+  reversed_movement_id UUID,
+  deleted_reason TEXT NOT NULL CHECK (length(btrim(deleted_reason)) > 0),
+  deleted_by TEXT NOT NULL CHECK (length(btrim(deleted_by)) > 0),
+  deleted_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  deletion_idempotency_key TEXT NOT NULL UNIQUE CHECK (length(btrim(deletion_idempotency_key)) BETWEEN 8 AND 160)
+);
+
+CREATE INDEX IF NOT EXISTS idx_deleted_stock_movements_product
+  ON public.deleted_stock_movements (product_id, deleted_at DESC);
+
+-- Least-privilege runtime role grants for stock_movements, deleted_stock_movements,
+-- and stock_movements_ledger_seq_seq (column-level INSERT excludes ledger_seq, id, created_at):
+--   REVOKE ALL ON TABLE public.stock_movements FROM <runtime_role>;
+--   GRANT SELECT ON TABLE public.stock_movements TO <runtime_role>;
+--   GRANT INSERT (
+--     product_id, invoice_id, invoice_number, return_operation_id,
+--     reversed_movement_id, movement_type, quantity_delta,
+--     previous_balance, new_balance, unit, actor, reason, idempotency_key
+--   ) ON TABLE public.stock_movements TO <runtime_role>;
+--   REVOKE ALL ON TABLE public.deleted_stock_movements FROM <runtime_role>;
+--   GRANT SELECT ON TABLE public.deleted_stock_movements TO <runtime_role>;
+--   REVOKE ALL ON SEQUENCE public.stock_movements_ledger_seq_seq FROM <runtime_role>;
+--   GRANT USAGE ON SEQUENCE public.stock_movements_ledger_seq_seq TO <runtime_role>;

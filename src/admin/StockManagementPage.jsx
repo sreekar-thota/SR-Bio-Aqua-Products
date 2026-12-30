@@ -1,6 +1,6 @@
 import React, { useEffect, useState, useCallback, useRef } from 'react';
 import Decimal from 'decimal.js';
-import { Plus, SlidersHorizontal, Bell, X, AlertTriangle, RefreshCw, RotateCcw } from 'lucide-react';
+import { Plus, SlidersHorizontal, Bell, X, AlertTriangle, RefreshCw, RotateCcw, Trash2 } from 'lucide-react';
 import { adminApi } from './adminApi';
 import {
   resolvePendingOpKey,
@@ -95,12 +95,13 @@ export default function StockManagementPage({ onNavigate, onAuthExpired }) {
 
   const [feedback, setFeedback] = useState({ type: '', text: '' });
 
-  // Active modal state: null | { mode: 'add' | 'adjust' | 'threshold', product }
+  // Active modal state: null | { mode: 'add' | 'adjust' | 'threshold' | 'undo', product } | { mode: 'delete-mov', movement }
   const [modal, setModal] = useState(null);
   const [formQty, setFormQty] = useState('');
   const [formDir, setFormDir] = useState('in');
   const [formReason, setFormReason] = useState('');
   const [formThreshold, setFormThreshold] = useState('');
+  const [formConfirmEligible, setFormConfirmEligible] = useState(false);
   const [formError, setFormError] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
@@ -162,9 +163,18 @@ export default function StockManagementPage({ onNavigate, onAuthExpired }) {
     setFormQty('');
     setFormDir('in');
     setFormReason('');
+    setFormConfirmEligible(false);
     setFormThreshold(product.lowStockThresholdDisplay || '0.000');
     idemKeyRef.current = { key: '', sig: '' };
     setModal({ mode, product });
+  };
+
+  const openDeleteMovementModal = (movement) => {
+    setFormError('');
+    setFormReason('');
+    setFormConfirmEligible(false);
+    idemKeyRef.current = { key: '', sig: '' };
+    setModal({ mode: 'delete-mov', movement });
   };
 
   const closeModal = () => {
@@ -182,6 +192,9 @@ export default function StockManagementPage({ onNavigate, onAuthExpired }) {
 
   const getProjected = () => {
     if (!modal || modal.mode === 'threshold') return null;
+    if (modal.mode === 'delete-mov') {
+      return new Decimal(modal.movement.projectedStockAfterDeletionDisplay || 0).toDecimalPlaces(3);
+    }
     const cur = new Decimal(modal.product.stockQtyDisplay || 0).toDecimalPlaces(3);
     if (modal.mode === 'undo') {
       const target = modal.product.lastReversibleStockIn;
@@ -217,6 +230,47 @@ export default function StockManagementPage({ onNavigate, onAuthExpired }) {
         });
         setModal(null);
         await loadStock();
+        return;
+      }
+
+      if (modal.mode === 'delete-mov') {
+        const mov = modal.movement;
+        const trimmedReason = formReason.trim();
+        if (!trimmedReason) {
+          setFormError('A deletion reason is mandatory.');
+          return;
+        }
+        if (!formConfirmEligible) {
+          setFormError('Please confirm this record is erroneous or test-only and permanent deletion is intended.');
+          return;
+        }
+        const opSlot = `sr_idem:mov:del:${mov.id}`;
+        const sig = JSON.stringify({
+          m: 'delete-mov',
+          id: mov.id,
+          r: trimmedReason,
+          cur: mov.currentStockDisplay,
+          proj: mov.projectedStockAfterDeletionDisplay
+        });
+        const idempotencyKey = getStableIdemKey(opSlot, 'mdel', sig);
+        setSubmitting(true);
+        const res = await adminApi.deleteStockMovement(mov.id, {
+          reason: trimmedReason,
+          confirmPermanentDelete: true,
+          confirmEligibleRecord: true,
+          expectedCurrentStock: mov.currentStockDisplay,
+          expectedProjectedStock: mov.projectedStockAfterDeletionDisplay,
+          idempotencyKey
+        });
+        clearPendingOpKey(opSlot);
+        idemKeyRef.current = { key: '', sig: '' };
+        setModal(null);
+        setMovOffset(0);
+        setFeedback({
+          type: res.isShortage ? 'warning' : 'success',
+          text: `${res.replayed ? 'Deletion already completed: ' : ''}Permanently deleted ${MOVEMENT_LABELS[mov.movementType]?.label || mov.movementType} (${formatSigned3(mov.quantityDeltaDisplay)} KGS) on ${mov.productName}. Updated balance: ${res.newStockDisplay} KGS.`
+        });
+        await Promise.all([loadStock(), loadMovements()]);
         return;
       }
 
@@ -314,11 +368,13 @@ export default function StockManagementPage({ onNavigate, onAuthExpired }) {
         return;
       }
       if (modal?.mode !== 'threshold' && err?.status && !isUncertainOutcomeError(err) && err.status !== 409) {
-        const opSlot = modal.mode === 'add'
-          ? `sr_idem:stock:add:${modal.product.productId}`
-          : modal.mode === 'undo'
-            ? `sr_idem:stock:undo:${modal.product.productId}:${modal.product.lastReversibleStockIn?.movementId || ''}`
-            : `sr_idem:stock:adj:${modal.product.productId}`;
+        const opSlot = modal.mode === 'delete-mov'
+          ? `sr_idem:mov:del:${modal.movement.id}`
+          : modal.mode === 'add'
+            ? `sr_idem:stock:add:${modal.product.productId}`
+            : modal.mode === 'undo'
+              ? `sr_idem:stock:undo:${modal.product.productId}:${modal.product.lastReversibleStockIn?.movementId || ''}`
+              : `sr_idem:stock:adj:${modal.product.productId}`;
         clearPendingOpKey(opSlot);
       }
       const uncertainHint =
@@ -573,6 +629,7 @@ export default function StockManagementPage({ onNavigate, onAuthExpired }) {
                     <th>Invoice Ref.</th>
                     <th>Actor</th>
                     <th>Reason</th>
+                    <th style={{ textAlign: 'center' }}>Actions</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -621,6 +678,30 @@ export default function StockManagementPage({ onNavigate, onAuthExpired }) {
                         </td>
                         <td style={{ fontSize: '0.78rem' }}>{m.actor}</td>
                         <td style={{ fontSize: '0.78rem', maxWidth: 220 }}>{m.reason || '-'}</td>
+                        <td style={{ textAlign: 'center' }}>
+                          {m.canDelete ? (
+                            <button
+                              type="button"
+                              className="admin-btn-icon admin-btn-icon-danger"
+                              title="Permanently delete latest eligible movement"
+                              aria-label={`Delete movement for ${m.productName}`}
+                              onClick={() => openDeleteMovementModal(m)}
+                            >
+                              <Trash2 size={14} />
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className="admin-btn-icon"
+                              disabled
+                              title={m.deleteBlockReason || 'This movement cannot be deleted individually.'}
+                              aria-label={m.deleteBlockReason || 'Movement protected'}
+                              style={{ opacity: 0.4, cursor: 'not-allowed' }}
+                            >
+                              <Trash2 size={14} />
+                            </button>
+                          )}
+                        </td>
                       </tr>
                     );
                   })}
@@ -670,6 +751,7 @@ export default function StockManagementPage({ onNavigate, onAuthExpired }) {
                 {modal.mode === 'undo' && `Undo Last Stock Addition — ${modal.product.name}`}
                 {modal.mode === 'adjust' && `Adjust Stock — ${modal.product.name}`}
                 {modal.mode === 'threshold' && `Edit Threshold — ${modal.product.name}`}
+                {modal.mode === 'delete-mov' && `Permanently Delete Movement — ${modal.movement.productName}`}
               </h3>
               <button
                 type="button"
@@ -683,21 +765,99 @@ export default function StockManagementPage({ onNavigate, onAuthExpired }) {
             </div>
 
             <form onSubmit={handleSubmitModal}>
-              <div className="admin-modal-meta">
-                <span>
-                  Current Stock:{' '}
-                  <strong className={new Decimal(modal.product.stockQtyDisplay || 0).lt(0) ? 'admin-stock-neg' : undefined}>
-                    {modal.product.stockQtyDisplay} KGS
-                  </strong>
-                </span>
-                <span className={`admin-badge ${getStatusBadgeClass(modal.product.status)}`}>
-                  {modal.product.status}
-                </span>
-              </div>
+              {modal.mode === 'delete-mov' ? (
+                <div className="admin-modal-meta">
+                  <span>
+                    Current Stock:{' '}
+                    <strong className={new Decimal(modal.movement.currentStockDisplay || 0).lt(0) ? 'admin-stock-neg' : undefined}>
+                      {modal.movement.currentStockDisplay} KGS
+                    </strong>
+                  </span>
+                  <span className="admin-badge admin-badge-shortage">Irreversible</span>
+                </div>
+              ) : (
+                <div className="admin-modal-meta">
+                  <span>
+                    Current Stock:{' '}
+                    <strong className={new Decimal(modal.product.stockQtyDisplay || 0).lt(0) ? 'admin-stock-neg' : undefined}>
+                      {modal.product.stockQtyDisplay} KGS
+                    </strong>
+                  </span>
+                  <span className={`admin-badge ${getStatusBadgeClass(modal.product.status)}`}>
+                    {modal.product.status}
+                  </span>
+                </div>
+              )}
 
               {formError && <div className="admin-banner admin-banner-error">{formError}</div>}
 
-              {modal.mode === 'threshold' ? (
+              {modal.mode === 'delete-mov' ? (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
+                  <div className="admin-banner admin-banner-error" style={{ marginBottom: 0 }}>
+                    <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 2 }} />
+                    <span>
+                      <strong>Permanent action:</strong> This removes the latest ledger row and stores a permanent deletion tombstone. Deleted movement IDs and keys can never be reused or restored.
+                    </span>
+                  </div>
+
+                  <div className="admin-modal-meta" style={{ flexDirection: 'column', gap: '0.25rem', marginBottom: 0 }}>
+                    <div><strong>Product:</strong> {modal.movement.productName}</div>
+                    <div>
+                      <strong>Movement Type:</strong>{' '}
+                      {MOVEMENT_LABELS[modal.movement.movementType]?.label || modal.movement.movementType}
+                    </div>
+                    <div>
+                      <strong>Quantity Change:</strong>{' '}
+                      <strong style={{ color: new Decimal(modal.movement.quantityDeltaDisplay || 0).lt(0) ? '#8f1d1d' : '#17391c' }}>
+                        {formatSigned3(modal.movement.quantityDeltaDisplay)} KGS
+                      </strong>
+                    </div>
+                    <div><strong>Recorded On (IST):</strong> {formatIstDateTime(modal.movement.createdAt)}</div>
+                    <div><strong>Current Stock:</strong> {modal.movement.currentStockDisplay} KGS</div>
+                  </div>
+
+                  {projectedBalance && (
+                    <div
+                      className={`admin-banner ${projectedBalance.lt(0) ? 'admin-banner-error' : 'admin-banner-success'}`}
+                      style={{ marginBottom: 0 }}
+                    >
+                      {projectedBalance.lt(0) && <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 2 }} />}
+                      <span>
+                        Projected Stock After Deletion:{' '}
+                        <strong className={projectedBalance.lt(0) ? 'admin-stock-neg' : undefined}>
+                          {projectedBalance.toFixed(3)} KGS
+                        </strong>
+                        {projectedBalance.lt(0) && ' — Stock Shortage warning (negative balance allowed).'}
+                      </span>
+                    </div>
+                  )}
+
+                  <div className="admin-field">
+                    <label className="admin-label" htmlFor="modal-del-reason">Deletion Reason *</label>
+                    <textarea
+                      id="modal-del-reason"
+                      className="admin-textarea"
+                      placeholder="Mandatory: e.g. Erroneous test entry, duplicate adjustment..."
+                      value={formReason}
+                      onChange={(e) => setFormReason(e.target.value)}
+                      maxLength={500}
+                      autoFocus
+                    />
+                  </div>
+
+                  <label className="admin-checkbox-row" style={{ alignItems: 'flex-start' }}>
+                    <input
+                      type="checkbox"
+                      checked={formConfirmEligible}
+                      onChange={(e) => setFormConfirmEligible(e.target.checked)}
+                      style={{ marginTop: 3 }}
+                    />
+                    <span style={{ fontSize: '0.8rem', lineHeight: 1.35 }}>
+                      I confirm this entry is erroneous or test-only (not required for statutory retention) and I want to permanently delete it.
+                    </span>
+                  </label>
+                </div>
+              ) : modal.mode === 'threshold' ? (
                 <div className="admin-field">
                   <label className="admin-label" htmlFor="modal-thr">Low-Stock Threshold (KGS)</label>
                   <input
@@ -850,18 +1010,20 @@ export default function StockManagementPage({ onNavigate, onAuthExpired }) {
                 </button>
                 <button
                   type="submit"
-                  className={`admin-btn ${modal.mode === 'undo' ? 'admin-btn-danger' : 'admin-btn-primary'}`}
-                  disabled={submitting}
+                  className={`admin-btn ${modal.mode === 'undo' || modal.mode === 'delete-mov' ? 'admin-btn-danger' : 'admin-btn-primary'}`}
+                  disabled={submitting || (modal.mode === 'delete-mov' && !formConfirmEligible)}
                 >
                   {submitting
-                    ? 'Saving...'
+                    ? modal.mode === 'delete-mov' ? 'Deleting...' : 'Saving...'
                     : modal.mode === 'add'
                       ? 'Add Stock'
                       : modal.mode === 'undo'
                         ? 'Confirm Undo Add'
-                        : modal.mode === 'adjust'
-                          ? 'Save Adjustment'
-                          : 'Save Threshold'}
+                        : modal.mode === 'delete-mov'
+                          ? 'Delete Permanently'
+                          : modal.mode === 'adjust'
+                            ? 'Save Adjustment'
+                            : 'Save Threshold'}
                 </button>
               </div>
             </form>

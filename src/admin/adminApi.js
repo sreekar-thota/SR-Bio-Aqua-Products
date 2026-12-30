@@ -126,6 +126,11 @@ export const adminApi = {
     params.set('offset', String(offset));
     return apiFetch(`/api/admin/stock/movements?${params.toString()}`);
   },
+  deleteStockMovement: (id, payload) =>
+    apiFetch(`/api/admin/stock/movements/${id}`, {
+      method: 'DELETE',
+      body: JSON.stringify(payload)
+    }),
   getInvoiceReturnable: (id) =>
     apiFetch(`/api/admin/invoices/${id}/returnable`),
   recordGoodsReturn: (id, payload) =>
