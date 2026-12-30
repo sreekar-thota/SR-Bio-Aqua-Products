@@ -34,6 +34,8 @@ import {
   updateLowStockThreshold,
   listStockMovements,
   deleteStockMovement,
+  previewTestStockReset,
+  resetTestStockMovements,
   listInvoices,
   getInvoiceDetail,
   createInvoice,
@@ -584,6 +586,42 @@ export async function handleApiRequest(req, res) {
     if (movDelMatch && method === 'DELETE') {
       const body = await readJsonBody(req);
       const result = await deleteStockMovement(movDelMatch[1], body, actor);
+      sendJson(res, 200, result);
+      return true;
+    }
+
+    if (pathname === '/api/admin/stock/reset-test-data/preview' && method === 'GET') {
+      const preview = await previewTestStockReset(url.searchParams.get('movementIds') || '');
+      sendJson(res, 200, preview);
+      return true;
+    }
+
+    if (pathname === '/api/admin/stock/reset-test-data' && method === 'POST') {
+      const cfg = resolveAuthConfig();
+      if (!cfg.configured) {
+        sendJson(res, 503, { error: 'Server authentication is not configured.' });
+        return true;
+      }
+      const ip = getClientIp(req);
+      const rate = await consumeRateLimit(ip, 'reset-pw-ip');
+      if (!rate.allowed) {
+        sendJson(
+          res,
+          429,
+          { error: `Too many failed password attempts. Try again in ${rate.retryAfterSec} seconds.` },
+          { 'Retry-After': String(rate.retryAfterSec) }
+        );
+        return true;
+      }
+      const body = await readJsonBody(req);
+      const pwdOk = verifyPassword(body?.confirmPassword || '', cfg.passwordHash);
+      if (!pwdOk) {
+        sendJson(res, 403, { error: 'Incorrect administrator password.' });
+        return true;
+      }
+      await clearFailedLogins(ip, 'reset-pw-ip');
+      const { confirmPassword: _omitPwd, actor: _omitActor, ...safeBody } = body || {};
+      const result = await resetTestStockMovements(safeBody, actor);
       sendJson(res, 200, result);
       return true;
     }

@@ -1,6 +1,6 @@
 import React, { useEffect, useState, useCallback, useRef } from 'react';
 import Decimal from 'decimal.js';
-import { Plus, SlidersHorizontal, Bell, X, AlertTriangle, RefreshCw, RotateCcw, Trash2 } from 'lucide-react';
+import { Plus, SlidersHorizontal, Bell, X, AlertTriangle, RefreshCw, RotateCcw, Trash2, ShieldAlert } from 'lucide-react';
 import { adminApi } from './adminApi';
 import {
   resolvePendingOpKey,
@@ -95,13 +95,18 @@ export default function StockManagementPage({ onNavigate, onAuthExpired }) {
 
   const [feedback, setFeedback] = useState({ type: '', text: '' });
 
-  // Active modal state: null | { mode: 'add' | 'adjust' | 'threshold' | 'undo', product } | { mode: 'delete-mov', movement }
+  // Active modal state: null | { mode: 'add' | 'adjust' | 'threshold' | 'undo', product } | { mode: 'delete-mov', movement } | { mode: 'reset-test' }
   const [modal, setModal] = useState(null);
   const [formQty, setFormQty] = useState('');
   const [formDir, setFormDir] = useState('in');
   const [formReason, setFormReason] = useState('');
   const [formThreshold, setFormThreshold] = useState('');
   const [formConfirmEligible, setFormConfirmEligible] = useState(false);
+  const [formPassword, setFormPassword] = useState('');
+  const [formTypedReset, setFormTypedReset] = useState('');
+  const [resetPreview, setResetPreview] = useState(null);
+  const [resetLoading, setResetLoading] = useState(false);
+  const [selectedResetIds, setSelectedResetIds] = useState([]);
   const [formError, setFormError] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
@@ -177,10 +182,72 @@ export default function StockManagementPage({ onNavigate, onAuthExpired }) {
     setModal({ mode: 'delete-mov', movement });
   };
 
+  const loadResetPreview = useCallback(
+    async (idsOrNull = null) => {
+      setResetLoading(true);
+      setFormError('');
+      try {
+        const res = await adminApi.previewResetTestData(idsOrNull);
+        setResetPreview(res);
+        setSelectedResetIds(res.selectedMovementIds || []);
+      } catch (err) {
+        if (err?.status === 401 && typeof onAuthExpired === 'function') {
+          onAuthExpired();
+          return;
+        }
+        setFormError(err?.message || 'Failed to load reset preview.');
+      } finally {
+        setResetLoading(false);
+      }
+    },
+    [onAuthExpired]
+  );
+
+  const openResetTestModal = () => {
+    setFormError('');
+    setFormReason('');
+    setFormConfirmEligible(false);
+    setFormPassword('');
+    setFormTypedReset('');
+    setResetPreview(null);
+    setSelectedResetIds([]);
+    idemKeyRef.current = { key: '', sig: '' };
+    setModal({ mode: 'reset-test' });
+    loadResetPreview(null);
+  };
+
+  const handleToggleResetMovement = (mov) => {
+    if (!resetPreview || resetLoading || submitting) return;
+    const allEligible = resetPreview.eligibleMovements || [];
+    const currentSet = new Set(selectedResetIds);
+    const shouldAdd = !currentSet.has(mov.id);
+
+    const groupIds = new Set([mov.id]);
+    if (mov.dependencyGroupKey) {
+      for (const m of allEligible) {
+        if (m.dependencyGroupKey === mov.dependencyGroupKey) groupIds.add(m.id);
+      }
+    }
+    if (mov.reversalMovementId) groupIds.add(mov.reversalMovementId);
+    if (mov.reversedMovementId) groupIds.add(mov.reversedMovementId);
+
+    for (const gid of groupIds) {
+      if (shouldAdd) currentSet.add(gid);
+      else currentSet.delete(gid);
+    }
+
+    const nextIds = allEligible.filter((m) => currentSet.has(m.id)).map((m) => m.id);
+    setSelectedResetIds(nextIds);
+    loadResetPreview(nextIds);
+  };
+
   const closeModal = () => {
     if (submitting) return;
     setModal(null);
     setFormError('');
+    setFormPassword('');
+    setFormTypedReset('');
+    setResetPreview(null);
     idemKeyRef.current = { key: '', sig: '' };
   };
 
@@ -191,10 +258,12 @@ export default function StockManagementPage({ onNavigate, onAuthExpired }) {
   };
 
   const getProjected = () => {
-    if (!modal || modal.mode === 'threshold') return null;
+    if (!modal || modal.mode === 'threshold' || modal.mode === 'reset-test') return null;
     if (modal.mode === 'delete-mov') {
+      if (!modal.movement) return null;
       return new Decimal(modal.movement.projectedStockAfterDeletionDisplay || 0).toDecimalPlaces(3);
     }
+    if (!modal.product) return null;
     const cur = new Decimal(modal.product.stockQtyDisplay || 0).toDecimalPlaces(3);
     if (modal.mode === 'undo') {
       const target = modal.product.lastReversibleStockIn;
@@ -230,6 +299,63 @@ export default function StockManagementPage({ onNavigate, onAuthExpired }) {
         });
         setModal(null);
         await loadStock();
+        return;
+      }
+
+      if (modal.mode === 'reset-test') {
+        const trimmedReason = formReason.trim();
+        if (!resetPreview?.canReset || selectedResetIds.length === 0) {
+          setFormError('Select a valid eligible movement group with no blocking issues.');
+          return;
+        }
+        if (!trimmedReason) {
+          setFormError('A reset reason is mandatory.');
+          return;
+        }
+        if (!formConfirmEligible) {
+          setFormError('Please confirm the selected records are test-only and not subject to retention.');
+          return;
+        }
+        if (!formPassword) {
+          setFormError('Current administrator password is required.');
+          return;
+        }
+        if (formTypedReset.trim() !== 'RESET TEST DATA') {
+          setFormError('Please type RESET TEST DATA exactly to confirm.');
+          return;
+        }
+        const opSlot = 'sr_idem:stock:reset';
+        const sig = JSON.stringify({
+          m: 'reset-test',
+          ids: [...selectedResetIds].sort(),
+          r: trimmedReason,
+          h: resetPreview.previewHash
+        });
+        const idempotencyKey = getStableIdemKey(opSlot, 'rst', sig);
+        const pwdToSend = formPassword;
+        setFormPassword('');
+        setSubmitting(true);
+        const res = await adminApi.resetTestData({
+          movementIds: selectedResetIds,
+          reason: trimmedReason,
+          confirmEligibleTestOnly: true,
+          confirmPermanentReset: true,
+          typedConfirmation: formTypedReset.trim(),
+          previewHash: resetPreview.previewHash,
+          confirmPassword: pwdToSend,
+          idempotencyKey
+        });
+        clearPendingOpKey(opSlot);
+        idemKeyRef.current = { key: '', sig: '' };
+        setModal(null);
+        setResetPreview(null);
+        setFormTypedReset('');
+        setMovOffset(0);
+        setFeedback({
+          type: 'success',
+          text: `${res.replayed ? 'Reset already applied: ' : ''}Reset ${res.deletedCount} eligible test movement(s) and created immutable tombstones.`
+        });
+        await Promise.all([loadStock(), loadMovements()]);
         return;
       }
 
@@ -367,14 +493,19 @@ export default function StockManagementPage({ onNavigate, onAuthExpired }) {
         onAuthExpired();
         return;
       }
+      if (modal?.mode === 'reset-test') {
+        setFormPassword('');
+      }
       if (modal?.mode !== 'threshold' && err?.status && !isUncertainOutcomeError(err) && err.status !== 409) {
-        const opSlot = modal.mode === 'delete-mov'
-          ? `sr_idem:mov:del:${modal.movement.id}`
-          : modal.mode === 'add'
-            ? `sr_idem:stock:add:${modal.product.productId}`
-            : modal.mode === 'undo'
-              ? `sr_idem:stock:undo:${modal.product.productId}:${modal.product.lastReversibleStockIn?.movementId || ''}`
-              : `sr_idem:stock:adj:${modal.product.productId}`;
+        const opSlot = modal.mode === 'reset-test'
+          ? 'sr_idem:stock:reset'
+          : modal.mode === 'delete-mov'
+            ? `sr_idem:mov:del:${modal.movement.id}`
+            : modal.mode === 'add'
+              ? `sr_idem:stock:add:${modal.product.productId}`
+              : modal.mode === 'undo'
+                ? `sr_idem:stock:undo:${modal.product.productId}:${modal.product.lastReversibleStockIn?.movementId || ''}`
+                : `sr_idem:stock:adj:${modal.product.productId}`;
         clearPendingOpKey(opSlot);
       }
       const uncertainHint =
@@ -436,14 +567,23 @@ export default function StockManagementPage({ onNavigate, onAuthExpired }) {
       <div className="admin-card">
         <div className="admin-card-header">
           <h2 className="admin-card-title">Current Inventory (5 Fixed Products)</h2>
-          <button
-            type="button"
-            className="admin-btn admin-btn-outline admin-btn-sm"
-            disabled={stockLoading}
-            onClick={() => { loadStock(); loadMovements(); }}
-          >
-            <RefreshCw size={14} /> Refresh
-          </button>
+          <div className="admin-actions-row">
+            <button
+              type="button"
+              className="admin-btn admin-btn-danger admin-btn-sm"
+              onClick={openResetTestModal}
+            >
+              <ShieldAlert size={14} /> Reset Test Data
+            </button>
+            <button
+              type="button"
+              className="admin-btn admin-btn-outline admin-btn-sm"
+              disabled={stockLoading}
+              onClick={() => { loadStock(); loadMovements(); }}
+            >
+              <RefreshCw size={14} /> Refresh
+            </button>
+          </div>
         </div>
 
         {stockError && <div className="admin-banner admin-banner-error">{stockError}</div>}
@@ -752,6 +892,7 @@ export default function StockManagementPage({ onNavigate, onAuthExpired }) {
                 {modal.mode === 'adjust' && `Adjust Stock — ${modal.product.name}`}
                 {modal.mode === 'threshold' && `Edit Threshold — ${modal.product.name}`}
                 {modal.mode === 'delete-mov' && `Permanently Delete Movement — ${modal.movement.productName}`}
+                {modal.mode === 'reset-test' && 'Reset Eligible Test Stock Data'}
               </h3>
               <button
                 type="button"
@@ -765,7 +906,15 @@ export default function StockManagementPage({ onNavigate, onAuthExpired }) {
             </div>
 
             <form onSubmit={handleSubmitModal}>
-              {modal.mode === 'delete-mov' ? (
+              {modal.mode === 'reset-test' ? (
+                <div className="admin-modal-meta">
+                  <span>
+                    Selected Movements:{' '}
+                    <strong>{selectedResetIds.length}</strong> of {resetPreview?.eligibleCount ?? 0} eligible
+                  </span>
+                  <span className="admin-badge admin-badge-shortage">Irreversible</span>
+                </div>
+              ) : modal.mode === 'delete-mov' ? (
                 <div className="admin-modal-meta">
                   <span>
                     Current Stock:{' '}
@@ -791,7 +940,139 @@ export default function StockManagementPage({ onNavigate, onAuthExpired }) {
 
               {formError && <div className="admin-banner admin-banner-error">{formError}</div>}
 
-              {modal.mode === 'delete-mov' ? (
+              {modal.mode === 'reset-test' ? (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.8rem' }}>
+                  <div className="admin-banner admin-banner-error" style={{ marginBottom: 0 }}>
+                    <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 2 }} />
+                    <span>
+                      <strong>Permanent group reset:</strong> Moves only explicitly selected test movements into immutable tombstones and recalculates stock. Existing tombstones, deleted invoice identities, customers, and invoice numbering are preserved.
+                    </span>
+                  </div>
+
+                  {resetLoading && !resetPreview ? (
+                    <p style={{ fontSize: '0.85rem', color: '#667166', margin: 0 }}>Loading reset preview...</p>
+                  ) : resetPreview ? (
+                    <>
+                      <div className="admin-field">
+                        <span className="admin-label">Eligible Test Movements ({resetPreview.eligibleCount || 0})</span>
+                        {(resetPreview.eligibleMovements || []).length === 0 ? (
+                          <p style={{ fontSize: '0.82rem', color: '#667166', margin: '0.25rem 0 0' }}>
+                            No eligible test movements are available to reset.
+                          </p>
+                        ) : (
+                          <div style={{ maxHeight: 175, overflowY: 'auto', border: '1px solid #d7e8cf', borderRadius: 6, padding: '0.4rem 0.55rem', display: 'flex', flexDirection: 'column', gap: '0.35rem' }}>
+                            {(resetPreview.eligibleMovements || []).map((em) => {
+                              const checked = selectedResetIds.includes(em.id);
+                              return (
+                                <label key={em.id} className="admin-checkbox-row" style={{ alignItems: 'flex-start', justifyContent: 'space-between', fontSize: '0.78rem', gap: '0.5rem' }}>
+                                  <span style={{ display: 'flex', alignItems: 'flex-start', gap: '0.4rem' }}>
+                                    <input
+                                      type="checkbox"
+                                      checked={checked}
+                                      disabled={resetLoading || submitting}
+                                      onChange={() => handleToggleResetMovement(em)}
+                                      style={{ marginTop: 2 }}
+                                    />
+                                    <span>
+                                      <strong>{em.productName}</strong> — {MOVEMENT_LABELS[em.movementType]?.label || em.movementType} ({formatSigned3(em.quantityDeltaDisplay)} KGS)
+                                      {em.invoiceId && (
+                                        <span style={{ color: '#667166' }}>
+                                          {' '}[Deleted Inv #{em.invoiceNumber || em.invoiceId.slice(0, 8)} — auto-grouped]
+                                        </span>
+                                      )}
+                                    </span>
+                                  </span>
+                                </label>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+
+                      {(resetPreview.perProductBeforeAfter || []).some((p) => p.affected) && (
+                        <div className="admin-modal-meta" style={{ flexDirection: 'column', gap: '0.25rem', marginBottom: 0 }}>
+                          <strong>Projected Stock Balances:</strong>
+                          {(resetPreview.perProductBeforeAfter || [])
+                            .filter((p) => p.affected)
+                            .map((p) => (
+                              <div key={p.productId} style={{ fontSize: '0.8rem' }}>
+                                {p.productName}: {p.currentStockDisplay} KGS → <strong>{p.projectedStockDisplay} KGS</strong>
+                              </div>
+                            ))}
+                        </div>
+                      )}
+
+                      {(resetPreview.protectedRecords || []).length > 0 && (
+                        <div className="admin-banner admin-banner-warning" style={{ marginBottom: 0, flexDirection: 'column', gap: '0.25rem' }}>
+                          <strong>Protected Movements ({resetPreview.protectedRecords.length}):</strong>
+                          {resetPreview.protectedRecords.slice(0, 4).map((pr) => (
+                            <div key={pr.id} style={{ fontSize: '0.76rem' }}>
+                              {pr.productName} ({MOVEMENT_LABELS[pr.movementType]?.label || pr.movementType}): {pr.blockingReason}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      {(resetPreview.blockingReasons || []).length > 0 && (
+                        <div className="admin-banner admin-banner-error" style={{ marginBottom: 0, flexDirection: 'column', gap: '0.2rem' }}>
+                          {resetPreview.blockingReasons.map((br, idx) => (
+                            <div key={idx} style={{ fontSize: '0.78rem' }}>{br}</div>
+                          ))}
+                        </div>
+                      )}
+                    </>
+                  ) : null}
+
+                  <div className="admin-field">
+                    <label className="admin-label" htmlFor="modal-reset-reason">Reset Reason *</label>
+                    <textarea
+                      id="modal-reset-reason"
+                      className="admin-textarea"
+                      placeholder="Mandatory: e.g. Remove initial Phase 9/10 verification test records..."
+                      value={formReason}
+                      onChange={(e) => setFormReason(e.target.value)}
+                      maxLength={500}
+                    />
+                  </div>
+
+                  <div className="admin-field">
+                    <label className="admin-label" htmlFor="modal-reset-pwd">Current Admin Password *</label>
+                    <input
+                      id="modal-reset-pwd"
+                      type="password"
+                      className="admin-input"
+                      autoComplete="current-password"
+                      placeholder="Re-enter your admin password"
+                      value={formPassword}
+                      onChange={(e) => setFormPassword(e.target.value)}
+                    />
+                  </div>
+
+                  <div className="admin-field">
+                    <label className="admin-label" htmlFor="modal-reset-typed">Type RESET TEST DATA to confirm *</label>
+                    <input
+                      id="modal-reset-typed"
+                      type="text"
+                      className="admin-input"
+                      placeholder="RESET TEST DATA"
+                      value={formTypedReset}
+                      onChange={(e) => setFormTypedReset(e.target.value)}
+                    />
+                  </div>
+
+                  <label className="admin-checkbox-row" style={{ alignItems: 'flex-start' }}>
+                    <input
+                      type="checkbox"
+                      checked={formConfirmEligible}
+                      onChange={(e) => setFormConfirmEligible(e.target.checked)}
+                      style={{ marginTop: 3 }}
+                    />
+                    <span style={{ fontSize: '0.78rem', lineHeight: 1.35 }}>
+                      I confirm the selected movements are test-only records not subject to accounting, tax, or statutory retention.
+                    </span>
+                  </label>
+                </div>
+              ) : modal.mode === 'delete-mov' ? (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
                   <div className="admin-banner admin-banner-error" style={{ marginBottom: 0 }}>
                     <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 2 }} />
@@ -1010,20 +1291,38 @@ export default function StockManagementPage({ onNavigate, onAuthExpired }) {
                 </button>
                 <button
                   type="submit"
-                  className={`admin-btn ${modal.mode === 'undo' || modal.mode === 'delete-mov' ? 'admin-btn-danger' : 'admin-btn-primary'}`}
-                  disabled={submitting || (modal.mode === 'delete-mov' && !formConfirmEligible)}
+                  className={`admin-btn ${modal.mode === 'undo' || modal.mode === 'delete-mov' || modal.mode === 'reset-test' ? 'admin-btn-danger' : 'admin-btn-primary'}`}
+                  disabled={
+                    submitting ||
+                    (modal.mode === 'delete-mov' && !formConfirmEligible) ||
+                    (modal.mode === 'reset-test' && (
+                      resetLoading ||
+                      !resetPreview?.canReset ||
+                      selectedResetIds.length === 0 ||
+                      !formReason.trim() ||
+                      !formConfirmEligible ||
+                      !formPassword ||
+                      formTypedReset.trim() !== 'RESET TEST DATA'
+                    ))
+                  }
                 >
                   {submitting
-                    ? modal.mode === 'delete-mov' ? 'Deleting...' : 'Saving...'
+                    ? modal.mode === 'delete-mov'
+                      ? 'Deleting...'
+                      : modal.mode === 'reset-test'
+                        ? 'Resetting...'
+                        : 'Saving...'
                     : modal.mode === 'add'
                       ? 'Add Stock'
                       : modal.mode === 'undo'
                         ? 'Confirm Undo Add'
                         : modal.mode === 'delete-mov'
                           ? 'Delete Permanently'
-                          : modal.mode === 'adjust'
-                            ? 'Save Adjustment'
-                            : 'Save Threshold'}
+                          : modal.mode === 'reset-test'
+                            ? 'Reset Test Data'
+                            : modal.mode === 'adjust'
+                              ? 'Save Adjustment'
+                              : 'Save Threshold'}
                 </button>
               </div>
             </form>

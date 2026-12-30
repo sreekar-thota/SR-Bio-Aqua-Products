@@ -97,8 +97,8 @@ export async function cleanupExpiredAuthRecords() {
  * Call before scryptSync so locked-out clients cannot exhaust CPU.
  * On successful login, call clearFailedLogins(ip).
  */
-export async function consumeRateLimit(ip) {
-  const rateKey = hashIdentifier(`login-ip:${String(ip || 'unknown').trim().toLowerCase()}`);
+export async function consumeRateLimit(ip, scope = 'login-ip') {
+  const rateKey = hashIdentifier(`${scope}:${String(ip || 'unknown').trim().toLowerCase()}`);
   const rows = await query(
     `INSERT INTO auth_rate_limits (rate_key, attempt_count, window_reset_at)
      VALUES ($1, 1, now() + ($2::double precision * interval '1 millisecond'))
@@ -163,8 +163,8 @@ export async function recordFailedLogin(ip) {
   return consumeRateLimit(ip);
 }
 
-export async function clearFailedLogins(ip) {
-  const rateKey = hashIdentifier(`login-ip:${String(ip || 'unknown').trim().toLowerCase()}`);
+export async function clearFailedLogins(ip, scope = 'login-ip') {
+  const rateKey = hashIdentifier(`${scope}:${String(ip || 'unknown').trim().toLowerCase()}`);
   await query(`DELETE FROM auth_rate_limits WHERE rate_key = $1`, [rateKey]);
 }
 

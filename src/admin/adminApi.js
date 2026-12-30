@@ -131,6 +131,19 @@ export const adminApi = {
       method: 'DELETE',
       body: JSON.stringify(payload)
     }),
+  previewResetTestData: (movementIds = null) => {
+    const params = new URLSearchParams();
+    if (Array.isArray(movementIds)) {
+      params.set('movementIds', movementIds.join(','));
+    }
+    const qs = params.toString();
+    return apiFetch(`/api/admin/stock/reset-test-data/preview${qs ? `?${qs}` : ''}`);
+  },
+  resetTestData: (payload) =>
+    apiFetch('/api/admin/stock/reset-test-data', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    }),
   getInvoiceReturnable: (id) =>
     apiFetch(`/api/admin/invoices/${id}/returnable`),
   recordGoodsReturn: (id, payload) =>

@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import Decimal from 'decimal.js';
-import { query, withTransaction, isDatabaseConfigured } from './db.js';
+import { query, withTransaction, withResetTransaction, isDatabaseConfigured } from './db.js';
 import { calculateInvoice } from '../src/invoice/calculations.js';
 
 Decimal.set({ precision: 20, rounding: Decimal.ROUND_HALF_UP });
@@ -94,6 +94,25 @@ async function withStockRetryTx(callback, maxAttempts = 3) {
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
       return await withTransaction(callback);
+    } catch (err) {
+      const idemRace =
+        err?.code === '23505' &&
+        (err?.constraint === 'stock_idempotency_pkey' || err?.constraint === 'stock_movements_idempotency_key_key');
+      if (idemRace && attempt < maxAttempts) {
+        continue;
+      }
+      if ((err?.code === '40001' || err?.code === '40P01') && attempt < maxAttempts) {
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
+async function withResetRetryTx(callback, maxAttempts = 3) {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await withResetTransaction(callback);
     } catch (err) {
       const idemRace =
         err?.code === '23505' &&
@@ -1766,6 +1785,411 @@ export async function deleteStockMovement(id, body, actor) {
           true,
           expectedCurrentDec.toFixed(3),
           expectedProjectedDec.toFixed(3)
+        ]
+      );
+      return res.rows[0].result;
+    } catch (err) {
+      const m = String(err?.message || '').match(/^ERR_(\d{3}):\s*(.+)$/);
+      if (m) {
+        throw makeAppError(Number(m[1]), m[2]);
+      }
+      throw err;
+    }
+  });
+}
+
+function buildResetPreviewHash(selectedRows, productsById, invoiceIdentitiesById) {
+  const itemsStr = [...selectedRows]
+    .sort((a, b) => String(a.id).toLowerCase().localeCompare(String(b.id).toLowerCase()))
+    .map((m) => `${String(m.id).toLowerCase()}:${m.ledger_seq}:${String(m.product_id).toLowerCase()}:${new Decimal(m.quantity_delta).toFixed(3)}`)
+    .join(',');
+
+  const affectedProdIds = Array.from(new Set(selectedRows.map((m) => String(m.product_id).toLowerCase()))).sort();
+  const prodsStr = affectedProdIds
+    .map((pid) => {
+      const p = productsById.get(pid);
+      return `${pid}:${new Decimal(p?.stock_qty ?? 0).toFixed(3)}`;
+    })
+    .join(',');
+
+  const affectedInvIds = Array.from(
+    new Set(selectedRows.filter((m) => m.invoice_id).map((m) => String(m.invoice_id).toLowerCase()))
+  ).sort();
+  const invsStr = affectedInvIds
+    .map((iid) => {
+      const ii = invoiceIdentitiesById.get(iid);
+      return `${iid}:${ii?.state || 'missing'}`;
+    })
+    .join(',');
+
+  return crypto.createHash('sha256').update(`${itemsStr}|${prodsStr}|${invsStr}`).digest('hex');
+}
+
+export async function previewTestStockReset(rawMovementIds = '') {
+  let requestedIds = null;
+  if (typeof rawMovementIds === 'string' && rawMovementIds.trim()) {
+    const parts = rawMovementIds.split(',').map((s) => s.trim()).filter(Boolean);
+    if (parts.length > 200) {
+      throw makeAppError(400, 'Selection exceeds maximum batch limit of 200 movements.');
+    }
+    const seen = new Set();
+    for (const pid of parts) {
+      if (!isValidUuid(pid)) {
+        throw makeAppError(400, `Invalid movement UUID: ${pid}`);
+      }
+      const norm = pid.toLowerCase();
+      if (seen.has(norm)) {
+        throw makeAppError(400, 'Duplicate movement IDs are not allowed in preview.');
+      }
+      seen.add(norm);
+    }
+    requestedIds = Array.from(seen);
+  }
+
+  const [prodRows, movRows] = await Promise.all([
+    query(`SELECT id, catalog_key, name, stock_qty FROM products ORDER BY name ASC`),
+    query(
+      `SELECT
+         m.*,
+         p.name AS product_name,
+         p.catalog_key,
+         ii.state AS invoice_identity_state,
+         ii.deleted_at AS invoice_deleted_at,
+         ii.deleted_by AS invoice_deleted_by,
+         ii.deleted_reason AS invoice_deleted_reason,
+         (inv.id IS NOT NULL) AS live_invoice_exists,
+         rev.id AS reversal_movement_id
+       FROM stock_movements m
+       JOIN products p ON p.id = m.product_id
+       LEFT JOIN invoice_identities ii ON ii.invoice_id = m.invoice_id
+       LEFT JOIN invoices inv ON inv.id = m.invoice_id
+       LEFT JOIN stock_movements rev
+         ON rev.reversed_movement_id = m.id
+        AND rev.movement_type = 'STOCK_ADD_REVERSAL'
+       ORDER BY m.ledger_seq DESC`
+    )
+  ]);
+
+  const productsById = new Map(prodRows.map((p) => [String(p.id).toLowerCase(), p]));
+  const movById = new Map(movRows.map((m) => [String(m.id).toLowerCase(), m]));
+  const invoiceIdentitiesById = new Map();
+  const movsByInvoiceId = new Map();
+  const movsByProductId = new Map();
+
+  for (const m of movRows) {
+    const pid = String(m.product_id).toLowerCase();
+    if (!movsByProductId.has(pid)) movsByProductId.set(pid, []);
+    movsByProductId.get(pid).push(m);
+    if (m.invoice_id) {
+      const iid = String(m.invoice_id).toLowerCase();
+      if (!movsByInvoiceId.has(iid)) movsByInvoiceId.set(iid, []);
+      movsByInvoiceId.get(iid).push(m);
+      if (!invoiceIdentitiesById.has(iid)) {
+        invoiceIdentitiesById.set(iid, {
+          invoiceId: m.invoice_id,
+          invoiceNumber: m.invoice_number || '',
+          state: m.invoice_identity_state || null,
+          deletedAt: toIsoString(m.invoice_deleted_at),
+          deletedBy: m.invoice_deleted_by || '',
+          deletedReason: m.invoice_deleted_reason || '',
+          liveInvoiceExists: Boolean(m.live_invoice_exists)
+        });
+      }
+    }
+  }
+
+  // Determine structurally eligible candidate movements (never tied to live/non-deleted invoice)
+  // Expand dependency closure iteratively from suffix candidates:
+  const isRowBaseEligible = (m) => {
+    if (!m.invoice_id) return true;
+    const ii = invoiceIdentitiesById.get(String(m.invoice_id).toLowerCase());
+    return Boolean(
+      ii &&
+      !ii.liveInvoiceExists &&
+      ii.state === 'deleted' &&
+      ii.deletedAt &&
+      String(ii.deletedBy || '').trim() &&
+      String(ii.deletedReason || '').trim()
+    );
+  };
+
+  // Compute maximal eligible suffix-closed set (movements that can safely be reset together)
+  const eligibleSet = new Set();
+  const blockReasonByMov = new Map();
+
+  for (const m of movRows) {
+    if (!isRowBaseEligible(m)) {
+      const iid = m.invoice_id ? String(m.invoice_id).toLowerCase() : null;
+      const ii = iid ? invoiceIdentitiesById.get(iid) : null;
+      if (ii?.liveInvoiceExists) {
+        blockReasonByMov.set(String(m.id).toLowerCase(), `Linked to live invoice #${m.invoice_number || ''}.`);
+      } else {
+        blockReasonByMov.set(String(m.id).toLowerCase(), 'Invoice identity is not verified as permanently deleted.');
+      }
+    } else {
+      eligibleSet.add(String(m.id).toLowerCase());
+    }
+  }
+
+  // Iteratively prune any movement blocked by a later movement on the same product,
+  // or belonging to a partially-ineligible invoice chain or reversal pair.
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const [pid, list] of movsByProductId.entries()) {
+      // list is ordered ledger_seq DESC (latest first)
+      let blockedAbove = false;
+      for (const m of list) {
+        const mid = String(m.id).toLowerCase();
+        if (!eligibleSet.has(mid)) {
+          blockedAbove = true;
+          continue;
+        }
+        if (blockedAbove) {
+          eligibleSet.delete(mid);
+          blockReasonByMov.set(mid, 'Protected because a later non-eligible movement exists on this product.');
+          changed = true;
+        }
+      }
+    }
+    for (const [iid, list] of movsByInvoiceId.entries()) {
+      const anyBlocked = list.some((m) => !eligibleSet.has(String(m.id).toLowerCase()));
+      if (anyBlocked) {
+        for (const m of list) {
+          const mid = String(m.id).toLowerCase();
+          if (eligibleSet.has(mid)) {
+            eligibleSet.delete(mid);
+            blockReasonByMov.set(mid, `Blocked because another movement for invoice #${m.invoice_number || ''} is protected.`);
+            changed = true;
+          }
+        }
+      }
+    }
+    for (const m of movRows) {
+      const mid = String(m.id).toLowerCase();
+      if (eligibleSet.has(mid) && m.reversal_movement_id) {
+        const revId = String(m.reversal_movement_id).toLowerCase();
+        if (!eligibleSet.has(revId)) {
+          eligibleSet.delete(mid);
+          blockReasonByMov.set(mid, 'Blocked because its linked reversal movement is protected.');
+          changed = true;
+        }
+      }
+    }
+  }
+
+  const eligibleMovements = movRows
+    .filter((m) => eligibleSet.has(String(m.id).toLowerCase()))
+    .map((m) => ({
+      id: m.id,
+      ledgerSeq: Number(m.ledger_seq),
+      productId: m.product_id,
+      productName: m.product_name,
+      movementType: m.movement_type,
+      quantityDeltaDisplay: new Decimal(m.quantity_delta).toDecimalPlaces(3).toFixed(3),
+      invoiceId: m.invoice_id || null,
+      invoiceNumber: m.invoice_number || '',
+      invoiceDeleted: m.invoice_identity_state === 'deleted',
+      reversedMovementId: m.reversed_movement_id || null,
+      reversalMovementId: m.reversal_movement_id || null,
+      dependencyGroupKey: m.invoice_id ? `inv:${String(m.invoice_id).toLowerCase()}` : null,
+      createdAt: toIsoString(m.created_at)
+    }));
+
+  const protectedRecords = movRows
+    .filter((m) => !eligibleSet.has(String(m.id).toLowerCase()))
+    .map((m) => ({
+      id: m.id,
+      ledgerSeq: Number(m.ledger_seq),
+      productName: m.product_name,
+      movementType: m.movement_type,
+      quantityDeltaDisplay: new Decimal(m.quantity_delta).toDecimalPlaces(3).toFixed(3),
+      invoiceNumber: m.invoice_number || '',
+      blockingReason: blockReasonByMov.get(String(m.id).toLowerCase()) || 'Protected ledger record.'
+    }));
+
+  // Determine active selection (requestedIds if supplied, otherwise all eligibleMovements)
+  let selectedRows = [];
+  const blockingReasons = [];
+  if (requestedIds !== null) {
+    if (requestedIds.length === 0) {
+      blockingReasons.push('Select at least one eligible movement.');
+    }
+    for (const rid of requestedIds) {
+      const row = movById.get(rid);
+      if (!row) {
+        blockingReasons.push(`Movement ${rid} was not found or was already deleted.`);
+      } else {
+        selectedRows.push(row);
+      }
+    }
+    if (blockingReasons.length === 0 && selectedRows.length > 0) {
+      const selSet = new Set(requestedIds);
+      for (const m of selectedRows) {
+        if (!isRowBaseEligible(m)) {
+          blockingReasons.push(blockReasonByMov.get(String(m.id).toLowerCase()) || `Movement ${m.id} is protected.`);
+        }
+        if (m.invoice_id) {
+          const chain = movsByInvoiceId.get(String(m.invoice_id).toLowerCase()) || [];
+          if (chain.some((c) => !selSet.has(String(c.id).toLowerCase()))) {
+            blockingReasons.push(`All movements for deleted invoice #${m.invoice_number || ''} must be selected together.`);
+          }
+        }
+        if (m.reversal_movement_id && !selSet.has(String(m.reversal_movement_id).toLowerCase())) {
+          blockingReasons.push(`STOCK_IN (${m.product_name}) has a live reversal that must also be selected.`);
+        }
+      }
+      // Suffix check per product
+      const byProdSel = new Map();
+      for (const m of selectedRows) {
+        const pid = String(m.product_id).toLowerCase();
+        if (!byProdSel.has(pid)) byProdSel.set(pid, []);
+        byProdSel.get(pid).push(m);
+      }
+      for (const [pid, selList] of byProdSel.entries()) {
+        const minSeq = Math.min(...selList.map((x) => Number(x.ledger_seq)));
+        const allList = movsByProductId.get(pid) || [];
+        const laterUnselected = allList.filter((x) => Number(x.ledger_seq) >= minSeq && !selSet.has(String(x.id).toLowerCase()));
+        if (laterUnselected.length > 0) {
+          const pName = productsById.get(pid)?.name || pid;
+          blockingReasons.push(`Unselected later movement(s) exist on ${pName} above selected movement(s).`);
+        }
+      }
+    }
+  } else {
+    selectedRows = eligibleMovements.map((em) => movById.get(String(em.id).toLowerCase()));
+  }
+
+  const dedupBlockingReasons = Array.from(new Set(blockingReasons));
+  const selectedMovementIds = selectedRows.map((m) => m.id);
+
+  // Per-product before/after balances
+  const removedByProd = new Map();
+  for (const m of selectedRows) {
+    const pid = String(m.product_id).toLowerCase();
+    const prev = removedByProd.get(pid) || new Decimal(0);
+    removedByProd.set(pid, prev.plus(m.quantity_delta).toDecimalPlaces(3));
+  }
+  const perProductBeforeAfter = prodRows.map((p) => {
+    const pid = String(p.id).toLowerCase();
+    const cur = new Decimal(p.stock_qty ?? 0).toDecimalPlaces(3);
+    const rem = removedByProd.get(pid) || new Decimal(0);
+    const proj = cur.minus(rem).toDecimalPlaces(3);
+    return {
+      productId: p.id,
+      catalogKey: p.catalog_key,
+      productName: p.name,
+      currentStockDisplay: cur.toFixed(3),
+      projectedStockDisplay: proj.toFixed(3),
+      removedDeltaDisplay: rem.toFixed(3),
+      affected: !rem.eq(0) || selectedRows.some((m) => String(m.product_id).toLowerCase() === pid)
+    };
+  });
+
+  const affectedInvoiceIdentities = Array.from(
+    new Set(selectedRows.filter((m) => m.invoice_id).map((m) => String(m.invoice_id).toLowerCase()))
+  )
+    .sort()
+    .map((iid) => {
+      const ii = invoiceIdentitiesById.get(iid);
+      return {
+        invoiceId: ii.invoiceId,
+        invoiceNumber: ii.invoiceNumber,
+        state: ii.state,
+        deletedAt: ii.deletedAt
+      };
+    });
+
+  const dependencyGroups = Array.from(
+    new Set(eligibleMovements.filter((m) => m.dependencyGroupKey).map((m) => m.dependencyGroupKey))
+  ).map((gKey) => {
+    const members = eligibleMovements.filter((m) => m.dependencyGroupKey === gKey);
+    return {
+      groupKey: gKey,
+      invoiceNumber: members[0]?.invoiceNumber || '',
+      movementIds: members.map((m) => m.id)
+    };
+  });
+
+  const previewHash =
+    selectedRows.length > 0 && dedupBlockingReasons.length === 0
+      ? buildResetPreviewHash(selectedRows, productsById, invoiceIdentitiesById)
+      : '';
+
+  return {
+    eligibleMovements,
+    eligibleCount: eligibleMovements.length,
+    selectedMovementIds,
+    selectedCount: selectedMovementIds.length,
+    affectedInvoiceIdentities,
+    perProductBeforeAfter,
+    dependencyGroups,
+    protectedRecords,
+    blockingReasons: dedupBlockingReasons,
+    canReset: selectedMovementIds.length > 0 && dedupBlockingReasons.length === 0,
+    previewHash
+  };
+}
+
+export async function resetTestStockMovements(body, actor) {
+  const rawIds = body?.movementIds;
+  if (!Array.isArray(rawIds) || rawIds.length === 0) {
+    throw makeAppError(400, 'At least one movement UUID must be selected.');
+  }
+  if (rawIds.length > 200) {
+    throw makeAppError(400, 'Selection exceeds maximum batch limit of 200 movements.');
+  }
+  const seen = new Set();
+  const cleanIds = [];
+  for (const id of rawIds) {
+    const s = String(id || '').trim();
+    if (!isValidUuid(s)) {
+      throw makeAppError(400, `Invalid movement UUID: ${s || '(empty)'}`);
+    }
+    const norm = s.toLowerCase();
+    if (seen.has(norm)) {
+      throw makeAppError(400, 'Duplicate movement IDs are not allowed.');
+    }
+    seen.add(norm);
+    cleanIds.push(norm);
+  }
+
+  const reason = String(body?.reason || '').trim();
+  if (!reason) {
+    throw makeAppError(400, 'A reset reason is mandatory.');
+  }
+  if (reason.length > 500) {
+    throw makeAppError(400, 'Reset reason cannot exceed 500 characters.');
+  }
+  if (body?.confirmEligibleTestOnly !== true || body?.confirmPermanentReset !== true) {
+    throw makeAppError(
+      400,
+      'You must confirm that the selected records are test-only and permanent reset is intended.'
+    );
+  }
+  if (String(body?.typedConfirmation || '').trim() !== 'RESET TEST DATA') {
+    throw makeAppError(400, 'Please type RESET TEST DATA exactly to confirm.');
+  }
+  const previewHash = String(body?.previewHash || '').trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(previewHash)) {
+    throw makeAppError(400, 'A valid 64-character previewHash is required.');
+  }
+  const idempotencyKey = parseIdempotencyKey(body?.idempotencyKey);
+
+  return withResetRetryTx(async (client) => {
+    try {
+      const res = await client.query(
+        `SELECT public.reset_eligible_test_stock_movements(
+          $1::uuid[], $2::text, $3::text, $4::text, $5::text, $6::boolean, $7::boolean
+        ) AS result`,
+        [
+          cleanIds,
+          reason,
+          String(actor || 'admin').trim() || 'admin',
+          idempotencyKey,
+          previewHash,
+          true,
+          true
         ]
       );
       return res.rows[0].result;

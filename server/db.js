@@ -36,12 +36,38 @@ export function loadEnvFiles() {
 let cachedSql = null;
 let cachedPool = null;
 let cachedUrlRef = null;
+let cachedResetPool = null;
+let cachedResetUrlRef = null;
 
 function getDatabaseUrl() {
   loadEnvFiles();
   const url = (process.env.DATABASE_URL || '').trim();
   if (!url) {
     throw new Error('DATABASE_URL is not configured in server environment variables.');
+  }
+  return url;
+}
+
+function getResetDatabaseUrl() {
+  loadEnvFiles();
+  const url = (process.env.RESET_DATABASE_URL || '').trim();
+  if (!url) {
+    const err = new Error('RESET_DATABASE_URL is not configured in server environment variables.');
+    err.status = 503;
+    throw err;
+  }
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    const err = new Error('RESET_DATABASE_URL is invalid.');
+    err.status = 503;
+    throw err;
+  }
+  if (!parsed.protocol.startsWith('postgres')) {
+    const err = new Error('RESET_DATABASE_URL must be a PostgreSQL connection string.');
+    err.status = 503;
+    throw err;
   }
   return url;
 }
@@ -99,12 +125,41 @@ export async function withTransaction(callback) {
 }
 
 /**
+ * Executes a callback inside a PostgreSQL transaction using the isolated
+ * RESET_DATABASE_URL connection (dedicated least-privilege reset role).
+ * Fails closed with HTTP 503 if RESET_DATABASE_URL is missing or invalid.
+ */
+export async function withResetTransaction(callback) {
+  const url = getResetDatabaseUrl();
+  if (!cachedResetPool || cachedResetUrlRef !== url) {
+    cachedResetPool = new Pool({ connectionString: url });
+    cachedResetUrlRef = url;
+  }
+  const client = await cachedResetPool.connect();
+  try {
+    await client.query('BEGIN');
+    const result = await callback(client);
+    await client.query('COMMIT');
+    return result;
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+/**
  * Closes any open pooled connection (useful for standalone CLI scripts like seed.js).
  */
 export async function closePool() {
   if (cachedPool) {
     await cachedPool.end();
     cachedPool = null;
+  }
+  if (cachedResetPool) {
+    await cachedResetPool.end();
+    cachedResetPool = null;
   }
 }
 

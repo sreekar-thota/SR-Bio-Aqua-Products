@@ -695,7 +695,8 @@ CREATE TABLE IF NOT EXISTS stock_idempotency (
     'INVOICE_CANCEL_RESTORE',
     'GOODS_RETURN_RESTORE',
     'INVOICE_DELETE',
-    'STOCK_MOVEMENT_DELETE'
+    'STOCK_MOVEMENT_DELETE',
+    'STOCK_TEST_RESET'
   )),
   request_hash TEXT NOT NULL CHECK (length(request_hash) = 64),
   result_summary JSONB NOT NULL,
@@ -713,7 +714,10 @@ CREATE TABLE IF NOT EXISTS public.deleted_stock_movements (
     'STOCK_IN',
     'ADJUSTMENT_IN',
     'ADJUSTMENT_OUT',
-    'STOCK_ADD_REVERSAL'
+    'STOCK_ADD_REVERSAL',
+    'INVOICE_DEDUCTION',
+    'INVOICE_CANCEL_RESTORE',
+    'GOODS_RETURN_RESTORE'
   )),
   quantity_delta NUMERIC(16, 3) NOT NULL CHECK (quantity_delta <> 0),
   previous_balance NUMERIC(16, 3) NOT NULL,
@@ -722,6 +726,13 @@ CREATE TABLE IF NOT EXISTS public.deleted_stock_movements (
   original_created_at TIMESTAMPTZ NOT NULL,
   original_idempotency_key TEXT NOT NULL UNIQUE CHECK (length(btrim(original_idempotency_key)) BETWEEN 8 AND 160),
   reversed_movement_id UUID,
+  invoice_id UUID REFERENCES public.invoice_identities(invoice_id) ON DELETE RESTRICT,
+  invoice_number TEXT NOT NULL DEFAULT '',
+  return_operation_id UUID,
+  reset_operation_id UUID,
+  original_unit TEXT NOT NULL DEFAULT 'KGS',
+  original_actor TEXT NOT NULL DEFAULT '',
+  original_reason TEXT NOT NULL DEFAULT '',
   deleted_reason TEXT NOT NULL CHECK (length(btrim(deleted_reason)) > 0),
   deleted_by TEXT NOT NULL CHECK (length(btrim(deleted_by)) > 0),
   deleted_at TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -730,6 +741,14 @@ CREATE TABLE IF NOT EXISTS public.deleted_stock_movements (
 
 CREATE INDEX IF NOT EXISTS idx_deleted_stock_movements_product
   ON public.deleted_stock_movements (product_id, deleted_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_deleted_stock_movements_reset_op
+  ON public.deleted_stock_movements (reset_operation_id)
+  WHERE reset_operation_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_deleted_stock_movements_invoice
+  ON public.deleted_stock_movements (invoice_id)
+  WHERE invoice_id IS NOT NULL;
 
 -- Least-privilege runtime role grants for stock_movements, deleted_stock_movements,
 -- and stock_movements_ledger_seq_seq (column-level INSERT excludes ledger_seq, id, created_at):
