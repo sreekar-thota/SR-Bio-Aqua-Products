@@ -1,6 +1,6 @@
 import React, { useEffect, useState, useCallback, useRef } from 'react';
 import Decimal from 'decimal.js';
-import { Plus, SlidersHorizontal, Bell, X, AlertTriangle, RefreshCw } from 'lucide-react';
+import { Plus, SlidersHorizontal, Bell, X, AlertTriangle, RefreshCw, RotateCcw } from 'lucide-react';
 import { adminApi } from './adminApi';
 import {
   resolvePendingOpKey,
@@ -14,6 +14,7 @@ const PAGE_SIZE = 10;
 
 const MOVEMENT_LABELS = {
   STOCK_IN: { label: 'Stock In', cls: 'admin-badge-instock' },
+  STOCK_ADD_REVERSAL: { label: 'Stock Add Reversal', cls: 'admin-badge-shortage' },
   ADJUSTMENT_IN: { label: 'Adjustment (+)', cls: 'admin-badge-instock' },
   ADJUSTMENT_OUT: { label: 'Adjustment (-)', cls: 'admin-badge-lowstock' },
   INVOICE_DEDUCTION: { label: 'Invoice Deduction', cls: 'admin-badge-shortage' },
@@ -182,6 +183,11 @@ export default function StockManagementPage({ onNavigate, onAuthExpired }) {
   const getProjected = () => {
     if (!modal || modal.mode === 'threshold') return null;
     const cur = new Decimal(modal.product.stockQtyDisplay || 0).toDecimalPlaces(3);
+    if (modal.mode === 'undo') {
+      const target = modal.product.lastReversibleStockIn;
+      if (!target) return null;
+      return cur.minus(new Decimal(target.quantityDisplay)).toDecimalPlaces(3);
+    }
     const s = String(formQty || '').trim();
     if (!s || !DECIMAL_3_RE.test(s)) return null;
     const q = new Decimal(s);
@@ -211,6 +217,39 @@ export default function StockManagementPage({ onNavigate, onAuthExpired }) {
         });
         setModal(null);
         await loadStock();
+        return;
+      }
+
+      if (modal.mode === 'undo') {
+        const target = modal.product.lastReversibleStockIn;
+        if (!target) {
+          setFormError('No eligible unreversed stock addition exists for this product.');
+          return;
+        }
+        const trimmedReason = formReason.trim();
+        if (!trimmedReason) {
+          setFormError('A reason is mandatory to reverse a stock addition.');
+          return;
+        }
+        const opSlot = `sr_idem:stock:undo:${modal.product.productId}:${target.movementId}`;
+        const sig = JSON.stringify({ m: 'undo', p: modal.product.productId, t: target.movementId, r: trimmedReason });
+        const idempotencyKey = getStableIdemKey(opSlot, 'rev', sig);
+        setSubmitting(true);
+        const res = await adminApi.undoLastAddStock({
+          productId: modal.product.productId,
+          targetMovementId: target.movementId,
+          reason: trimmedReason,
+          idempotencyKey
+        });
+        clearPendingOpKey(opSlot);
+        idemKeyRef.current = { key: '', sig: '' };
+        setModal(null);
+        setMovOffset(0);
+        setFeedback({
+          type: res.stockWarning ? 'warning' : 'success',
+          text: `${res.replayed ? 'Reversal already applied: ' : ''}Reversed +${target.quantityDisplay} KGS addition on ${modal.product.name}. New balance: ${res.stock.stockQtyDisplay} KGS.`
+        });
+        await Promise.all([loadStock(), loadMovements()]);
         return;
       }
 
@@ -277,7 +316,9 @@ export default function StockManagementPage({ onNavigate, onAuthExpired }) {
       if (modal?.mode !== 'threshold' && err?.status && !isUncertainOutcomeError(err) && err.status !== 409) {
         const opSlot = modal.mode === 'add'
           ? `sr_idem:stock:add:${modal.product.productId}`
-          : `sr_idem:stock:adj:${modal.product.productId}`;
+          : modal.mode === 'undo'
+            ? `sr_idem:stock:undo:${modal.product.productId}:${modal.product.lastReversibleStockIn?.movementId || ''}`
+            : `sr_idem:stock:adj:${modal.product.productId}`;
         clearPendingOpKey(opSlot);
       }
       const uncertainHint =
@@ -397,6 +438,19 @@ export default function StockManagementPage({ onNavigate, onAuthExpired }) {
                           <button
                             type="button"
                             className="admin-btn admin-btn-outline admin-btn-sm"
+                            disabled={!item.lastReversibleStockIn}
+                            title={
+                              item.lastReversibleStockIn
+                                ? `Undo latest unreversed addition (+${item.lastReversibleStockIn.quantityDisplay} KGS)`
+                                : 'No eligible unreversed stock addition available'
+                            }
+                            onClick={() => openModal('undo', item)}
+                          >
+                            <RotateCcw size={13} /> Undo Last Add
+                          </button>
+                          <button
+                            type="button"
+                            className="admin-btn admin-btn-outline admin-btn-sm"
                             onClick={() => openModal('adjust', item)}
                           >
                             <SlidersHorizontal size={13} /> Adjust
@@ -455,6 +509,7 @@ export default function StockManagementPage({ onNavigate, onAuthExpired }) {
             >
               <option value="">All Types</option>
               <option value="STOCK_IN">Stock In</option>
+              <option value="STOCK_ADD_REVERSAL">Stock Add Reversal</option>
               <option value="ADJUSTMENT_IN">Adjustment (+)</option>
               <option value="ADJUSTMENT_OUT">Adjustment (-)</option>
               <option value="INVOICE_DEDUCTION">Invoice Deduction</option>
@@ -529,7 +584,14 @@ export default function StockManagementPage({ onNavigate, onAuthExpired }) {
                       <tr key={m.id}>
                         <td style={{ whiteSpace: 'nowrap', fontSize: '0.78rem' }}>{formatIstDateTime(m.createdAt)}</td>
                         <td><strong>{m.productName}</strong></td>
-                        <td><span className={`admin-badge ${meta.cls}`}>{meta.label}</span></td>
+                        <td>
+                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, alignItems: 'center' }}>
+                            <span className={`admin-badge ${meta.cls}`}>{meta.label}</span>
+                            {m.movementType === 'STOCK_IN' && m.isReversed && (
+                              <span className="admin-badge admin-badge-draft">Reversed</span>
+                            )}
+                          </div>
+                        </td>
                         <td style={{ textAlign: 'right', fontWeight: 700, color: isNegDelta ? '#8f1d1d' : '#17391c' }}>
                           {formatSigned3(m.quantityDeltaDisplay)}
                         </td>
@@ -539,13 +601,20 @@ export default function StockManagementPage({ onNavigate, onAuthExpired }) {
                         </td>
                         <td>
                           {m.invoiceId ? (
-                            <button
-                              type="button"
-                              className="admin-link-btn"
-                              onClick={() => onNavigate(`/admin/invoices/${m.invoiceId}`)}
-                            >
-                              #{m.invoiceNumber || m.invoiceId.slice(0, 8)}
-                            </button>
+                            m.invoiceDeleted ? (
+                              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, color: '#667166' }}>
+                                <span>#{m.invoiceNumber || m.invoiceId.slice(0, 8)}</span>
+                                <span className="admin-badge admin-badge-cancelled">Deleted</span>
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                className="admin-link-btn"
+                                onClick={() => onNavigate(`/admin/invoices/${m.invoiceId}`)}
+                              >
+                                #{m.invoiceNumber || m.invoiceId.slice(0, 8)}
+                              </button>
+                            )
                           ) : (
                             <span style={{ color: '#667166' }}>-</span>
                           )}
@@ -598,6 +667,7 @@ export default function StockManagementPage({ onNavigate, onAuthExpired }) {
             <div className="admin-modal-header">
               <h3 className="admin-modal-title">
                 {modal.mode === 'add' && `Add Stock — ${modal.product.name}`}
+                {modal.mode === 'undo' && `Undo Last Stock Addition — ${modal.product.name}`}
                 {modal.mode === 'adjust' && `Adjust Stock — ${modal.product.name}`}
                 {modal.mode === 'threshold' && `Edit Threshold — ${modal.product.name}`}
               </h3>
@@ -643,6 +713,59 @@ export default function StockManagementPage({ onNavigate, onAuthExpired }) {
                   <span style={{ fontSize: '0.75rem', color: '#667166' }}>
                     0 or positive number, up to 3 decimal places. Does not alter stock balance.
                   </span>
+                </div>
+              ) : modal.mode === 'undo' ? (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
+                  {modal.product.lastReversibleStockIn && (
+                    <div className="admin-modal-meta" style={{ flexDirection: 'column', gap: '0.25rem', marginBottom: 0 }}>
+                      <div>
+                        <strong>Original Added Quantity:</strong> +{modal.product.lastReversibleStockIn.quantityDisplay} KGS
+                      </div>
+                      <div>
+                        <strong>Added On (IST):</strong> {formatIstDateTime(modal.product.lastReversibleStockIn.createdAt)}
+                      </div>
+                      <div>
+                        <strong>Added By:</strong> {modal.product.lastReversibleStockIn.actor || '-'}
+                      </div>
+                      {modal.product.lastReversibleStockIn.reason && (
+                        <div>
+                          <strong>Original Note:</strong> {modal.product.lastReversibleStockIn.reason}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {projectedBalance && (
+                    <div
+                      className={`admin-banner ${projectedBalance.lt(0) ? 'admin-banner-error' : 'admin-banner-success'}`}
+                      style={{ marginBottom: 0 }}
+                    >
+                      {projectedBalance.lt(0) && <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 2 }} />}
+                      <span>
+                        Projected Stock Balance:{' '}
+                        <strong className={projectedBalance.lt(0) ? 'admin-stock-neg' : undefined}>
+                          {projectedBalance.toFixed(3)} KGS
+                        </strong>
+                        {projectedBalance.lt(0) && ' — Stock Shortage warning (allowed; new stock additions will offset it).'}
+                      </span>
+                    </div>
+                  )}
+
+                  <div className="admin-field">
+                    <label className="admin-label" htmlFor="modal-reason">Reversal Reason *</label>
+                    <textarea
+                      id="modal-reason"
+                      className="admin-textarea"
+                      placeholder="Mandatory: e.g. Duplicate stock entry, wrong quantity entered..."
+                      value={formReason}
+                      onChange={(e) => setFormReason(e.target.value)}
+                      maxLength={500}
+                      autoFocus
+                    />
+                  </div>
+                  <p style={{ fontSize: '0.74rem', color: '#667166', margin: 0 }}>
+                    Creates a new immutable <strong>Stock Add Reversal</strong> movement linked to the original addition. The original movement is never edited or deleted.
+                  </p>
                 </div>
               ) : (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
@@ -725,14 +848,20 @@ export default function StockManagementPage({ onNavigate, onAuthExpired }) {
                 >
                   Cancel
                 </button>
-                <button type="submit" className="admin-btn admin-btn-primary" disabled={submitting}>
+                <button
+                  type="submit"
+                  className={`admin-btn ${modal.mode === 'undo' ? 'admin-btn-danger' : 'admin-btn-primary'}`}
+                  disabled={submitting}
+                >
                   {submitting
                     ? 'Saving...'
                     : modal.mode === 'add'
                       ? 'Add Stock'
-                      : modal.mode === 'adjust'
-                        ? 'Save Adjustment'
-                        : 'Save Threshold'}
+                      : modal.mode === 'undo'
+                        ? 'Confirm Undo Add'
+                        : modal.mode === 'adjust'
+                          ? 'Save Adjustment'
+                          : 'Save Threshold'}
                 </button>
               </div>
             </form>

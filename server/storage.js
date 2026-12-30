@@ -12,6 +12,7 @@ const IDEM_KEY_RE = /^[A-Za-z0-9:._-]{8,160}$/;
 const NUMERIC_16_3_MAX = new Decimal('9999999999999.999');
 const VALID_MOVEMENT_TYPES = new Set([
   'STOCK_IN',
+  'STOCK_ADD_REVERSAL',
   'INVOICE_DEDUCTION',
   'INVOICE_CANCEL_RESTORE',
   'GOODS_RETURN_RESTORE',
@@ -218,7 +219,10 @@ function mapStockMovementRow(row) {
     catalogKey: row.catalog_key || null,
     invoiceId: row.invoice_id || null,
     invoiceNumber: row.invoice_number || '',
+    invoiceDeleted: row.invoice_identity_state === 'deleted',
     returnOperationId: row.return_operation_id || null,
+    reversedMovementId: row.reversed_movement_id || null,
+    isReversed: Boolean(row.is_reversed),
     movementType: row.movement_type,
     quantityDelta: num(deltaDec.toFixed(3), 0),
     quantityDeltaDisplay: deltaDec.toFixed(3),
@@ -684,15 +688,28 @@ export function parseNumericInvoiceSuffix(invoiceNumber, invoicePrefix = '') {
   return Number(parsed);
 }
 
-function allocateAutoInvoiceNumber(settings) {
-  const nextNum = settings.nextInvoiceNumber;
-  if (!Number.isSafeInteger(nextNum) || nextNum < 1 || nextNum >= PG_INT_MAX) {
-    throw makeAppError(
-      409,
-      'Invoice numbering limit reached (maximum sequence is 2,147,483,646). Please configure a new invoice prefix or adjust numbering settings.'
+async function allocateAutoInvoiceNumberTx(client, settings) {
+  let nextNum = settings.nextInvoiceNumber;
+  while (true) {
+    if (!Number.isSafeInteger(nextNum) || nextNum < 1 || nextNum >= PG_INT_MAX) {
+      throw makeAppError(
+        409,
+        'Invoice numbering limit reached (maximum sequence is 2,147,483,646). Please configure a new invoice prefix or adjust numbering settings.'
+      );
+    }
+    const candidate = `${settings.invoicePrefix || ''}${nextNum}`;
+    const existsRes = await client.query(
+      `SELECT 1 FROM invoice_identities WHERE invoice_number_normalized = lower(trim($1))
+       UNION ALL
+       SELECT 1 FROM invoices WHERE invoice_number_normalized = lower(trim($1))
+       LIMIT 1`,
+      [candidate]
     );
+    if (existsRes.rows.length === 0) {
+      return candidate;
+    }
+    nextNum += 1;
   }
-  return `${settings.invoicePrefix || ''}${nextNum}`;
 }
 
 async function advanceNextInvoiceNumberTx(client, invoiceNumber, settings) {
@@ -1076,9 +1093,214 @@ export async function deleteProduct() {
 // ----------------------------------------------------------------------------
 // 3b. STOCK MANAGEMENT (Immutable Ledger, Signed Balances & Idempotency)
 // ----------------------------------------------------------------------------
+async function fetchLastReversibleStockInByProduct(client = null) {
+  const sqlText = `
+    SELECT DISTINCT ON (m.product_id)
+      m.id,
+      m.product_id,
+      m.quantity_delta,
+      m.reason,
+      m.actor,
+      m.created_at
+    FROM stock_movements m
+    LEFT JOIN stock_movements r
+      ON r.reversed_movement_id = m.id
+     AND r.movement_type = 'STOCK_ADD_REVERSAL'
+    WHERE m.movement_type = 'STOCK_IN'
+      AND r.id IS NULL
+    ORDER BY m.product_id, m.created_at DESC, m.id DESC
+  `;
+  const rows = client ? (await client.query(sqlText)).rows : await query(sqlText);
+  const map = new Map();
+  for (const r of rows) {
+    const qtyDec = new Decimal(r.quantity_delta).toDecimalPlaces(3);
+    map.set(String(r.product_id).toLowerCase(), {
+      movementId: r.id,
+      quantity: num(qtyDec.toFixed(3), 0),
+      quantityDisplay: qtyDec.toFixed(3),
+      reason: r.reason || '',
+      actor: r.actor || '',
+      createdAt: toIsoString(r.created_at)
+    });
+  }
+  return map;
+}
+
 export async function listStock() {
-  const rows = await query(`SELECT * FROM products ORDER BY created_at ASC, name ASC`);
-  return rows.map(mapStockItemRow);
+  const [rows, lastAddMap] = await Promise.all([
+    query(`SELECT * FROM products ORDER BY created_at ASC, name ASC`),
+    fetchLastReversibleStockInByProduct()
+  ]);
+  return rows.map((row) => ({
+    ...mapStockItemRow(row),
+    lastReversibleStockIn: lastAddMap.get(String(row.id).toLowerCase()) || null
+  }));
+}
+
+export async function undoLastAddStock(body, actor) {
+  const productId = String(body?.productId || '').trim();
+  if (!isValidUuid(productId)) {
+    throw makeAppError(400, 'A valid productId UUID is required.');
+  }
+  const targetMovementId = String(body?.targetMovementId || '').trim();
+  if (!isValidUuid(targetMovementId)) {
+    throw makeAppError(400, 'A valid targetMovementId UUID is required.');
+  }
+  const reason = String(body?.reason || '').trim();
+  if (!reason) {
+    throw makeAppError(400, 'A reason is mandatory to reverse a stock addition.');
+  }
+  if (reason.length > 500) {
+    throw makeAppError(400, 'Reason cannot exceed 500 characters.');
+  }
+  const idempotencyKey = parseIdempotencyKey(body?.idempotencyKey);
+  const operationType = 'STOCK_ADD_REVERSAL';
+  const requestHash = hashCanonicalRequest({
+    operationType,
+    productId: productId.toLowerCase(),
+    targetMovementId: targetMovementId.toLowerCase(),
+    reason
+  });
+
+  return withStockRetryTx(async (client) => {
+    const prodRes = await client.query(`SELECT * FROM products WHERE id = $1 FOR UPDATE`, [productId]);
+    if (prodRes.rows.length === 0) {
+      throw makeAppError(404, 'Product not found.');
+    }
+
+    const replay = await checkIdempotencyTx(client, idempotencyKey, operationType, requestHash);
+    if (replay) return { ...replay, replayed: true };
+
+    const targetRes = await client.query(
+      `SELECT * FROM stock_movements WHERE id = $1 LIMIT 1`,
+      [targetMovementId]
+    );
+    if (targetRes.rows.length === 0) {
+      throw makeAppError(404, 'Target stock addition movement not found.');
+    }
+    const target = targetRes.rows[0];
+    if (String(target.product_id).toLowerCase() !== productId.toLowerCase()) {
+      throw makeAppError(400, 'Target movement does not belong to the selected product.');
+    }
+    if (target.movement_type !== 'STOCK_IN') {
+      throw makeAppError(
+        400,
+        'Only STOCK_IN additions can be reversed with Undo Last Add.'
+      );
+    }
+
+    const alreadyRevRes = await client.query(
+      `SELECT id FROM stock_movements
+       WHERE reversed_movement_id = $1 AND movement_type = 'STOCK_ADD_REVERSAL'
+       LIMIT 1`,
+      [target.id]
+    );
+    if (alreadyRevRes.rows.length > 0) {
+      throw makeAppError(409, 'This stock addition has already been reversed.');
+    }
+
+    const latestRes = await client.query(
+      `SELECT m.id
+       FROM stock_movements m
+       LEFT JOIN stock_movements r
+         ON r.reversed_movement_id = m.id
+        AND r.movement_type = 'STOCK_ADD_REVERSAL'
+       WHERE m.product_id = $1
+         AND m.movement_type = 'STOCK_IN'
+         AND r.id IS NULL
+       ORDER BY m.created_at DESC, m.id DESC
+       LIMIT 1`,
+      [productId]
+    );
+    if (latestRes.rows.length === 0) {
+      throw makeAppError(409, 'No eligible unreversed stock addition exists for this product.');
+    }
+    if (String(latestRes.rows[0].id).toLowerCase() !== String(target.id).toLowerCase()) {
+      throw makeAppError(
+        409,
+        'A newer unreversed stock addition exists for this product. Please refresh Stock Management before undoing.'
+      );
+    }
+
+    const prod = prodRes.rows[0];
+    const origQtyDec = new Decimal(target.quantity_delta).toDecimalPlaces(3);
+    const deltaDec = origQtyDec.neg().toDecimalPlaces(3);
+    const prevDec = new Decimal(prod.stock_qty ?? 0).toDecimalPlaces(3);
+    const nextDec = prevDec.plus(deltaDec).toDecimalPlaces(3);
+    if (nextDec.abs().gt(NUMERIC_16_3_MAX)) {
+      throw makeAppError(400, 'Resulting stock balance exceeds supported NUMERIC(16,3) limit.');
+    }
+
+    const updRes = await client.query(
+      `UPDATE products SET stock_qty = $1 WHERE id = $2 RETURNING *`,
+      [nextDec.toFixed(3), productId]
+    );
+
+    const revMovKey = `rev:${target.id}`;
+    let movRow;
+    try {
+      const movRes = await client.query(
+        `INSERT INTO stock_movements (
+          product_id, invoice_id, invoice_number, return_operation_id, reversed_movement_id,
+          movement_type, quantity_delta, previous_balance, new_balance,
+          unit, actor, reason, idempotency_key
+        ) VALUES (
+          $1, NULL, '', NULL, $2,
+          'STOCK_ADD_REVERSAL', $3, $4, $5,
+          'KGS', $6, $7, $8
+        ) RETURNING *`,
+        [
+          productId,
+          target.id,
+          deltaDec.toFixed(3),
+          prevDec.toFixed(3),
+          nextDec.toFixed(3),
+          actor || 'admin',
+          reason,
+          revMovKey
+        ]
+      );
+      movRow = movRes.rows[0];
+    } catch (err) {
+      if (err?.code === '23505') {
+        throw makeAppError(409, 'This stock addition has already been reversed.');
+      }
+      throw err;
+    }
+
+    const lastAddMap = await fetchLastReversibleStockInByProduct(client);
+    const stockWarning = buildStockWarning(prod, prevDec, origQtyDec);
+
+    const summary = {
+      stock: {
+        ...mapStockItemRow(updRes.rows[0]),
+        lastReversibleStockIn: lastAddMap.get(String(productId).toLowerCase()) || null
+      },
+      movement: mapStockMovementRow({
+        ...movRow,
+        product_name: prod.name,
+        catalog_key: prod.catalog_key
+      }),
+      reversedMovementId: target.id,
+      stockWarning
+    };
+
+    await client.query(
+      `INSERT INTO stock_idempotency (idempotency_key, operation_type, request_hash, result_summary, actor)
+       VALUES ($1, $2, $3, $4::jsonb, $5)`,
+      [idempotencyKey, operationType, requestHash, JSON.stringify(summary), actor || 'admin']
+    );
+
+    await insertAuditTx(client, {
+      actor,
+      action: 'STOCK_ADD_REVERSED',
+      entityType: 'product',
+      entityId: productId,
+      details: `Reversed STOCK_IN ${origQtyDec.toFixed(3)} KGS on ${prod.name} (${prevDec.toFixed(3)} -> ${nextDec.toFixed(3)} KGS). Reason: ${reason}`
+    });
+
+    return { ...summary, replayed: false };
+  });
 }
 
 async function checkIdempotencyTx(client, idempotencyKey, operationType, requestHash) {
@@ -1376,9 +1598,18 @@ export async function listStockMovements({
   const total = countRows[0]?.total || 0;
 
   const rows = await query(
-    `SELECT m.*, p.name AS product_name, p.catalog_key
+    `SELECT
+       m.*,
+       p.name AS product_name,
+       p.catalog_key,
+       ii.state AS invoice_identity_state,
+       (rev.id IS NOT NULL) AS is_reversed
      FROM stock_movements m
      JOIN products p ON p.id = m.product_id
+     LEFT JOIN invoice_identities ii ON ii.invoice_id = m.invoice_id
+     LEFT JOIN stock_movements rev
+       ON rev.reversed_movement_id = m.id
+      AND rev.movement_type = 'STOCK_ADD_REVERSAL'
      ${whereSql}
      ORDER BY m.created_at DESC, m.id DESC
      LIMIT $${pIdx++} OFFSET $${pIdx++}`,
@@ -1514,21 +1745,23 @@ export async function createInvoice(rawBody, actor) {
       throw makeAppError(400, 'Add at least one product row.');
     }
 
-    // Safe automatic number allocation if blank/AUTO
+    // Safe automatic number allocation if blank/AUTO (skips reserved/deleted numbers)
     let invoiceNumber = sanitized.invoiceNumber;
     if (!invoiceNumber || invoiceNumber.toUpperCase() === 'AUTO') {
-      invoiceNumber = allocateAutoInvoiceNumber(settings);
+      invoiceNumber = await allocateAutoInvoiceNumberTx(client, settings);
     }
 
-    // 4. Enforce uniqueness across ALL statuses (including cancelled)
+    // 4. Enforce uniqueness across ALL statuses AND permanently deleted invoice_identities
     const dupRes = await client.query(
-      `SELECT id, status FROM invoices WHERE invoice_number_normalized = lower(trim($1)) LIMIT 1`,
+      `SELECT invoice_id AS id, state FROM invoice_identities
+       WHERE invoice_number_normalized = lower(trim($1))
+       LIMIT 1`,
       [invoiceNumber]
     );
     if (dupRes.rows.length > 0) {
       throw makeAppError(
         409,
-        `Invoice number "${invoiceNumber}" already exists. Cancelled and finalized invoice numbers cannot be reused.`
+        `Invoice number "${invoiceNumber}" already exists or is permanently reserved (cancelled, finalized, or deleted) and cannot be reused.`
       );
     }
 
@@ -1759,20 +1992,20 @@ export async function updateInvoice(id, rawBody, actor) {
 
     let invoiceNumber = sanitized.invoiceNumber || existing.invoice_number;
     if (invoiceNumber.toUpperCase() === 'AUTO') {
-      invoiceNumber = allocateAutoInvoiceNumber(settings);
+      invoiceNumber = await allocateAutoInvoiceNumberTx(client, settings);
     }
 
-    // Check duplicate against ALL other invoices (including cancelled)
+    // Check duplicate against ALL other invoices AND permanently deleted reservations
     const dupRes = await client.query(
-      `SELECT id FROM invoices
-       WHERE invoice_number_normalized = lower(trim($1)) AND id <> $2
+      `SELECT invoice_id AS id FROM invoice_identities
+       WHERE invoice_number_normalized = lower(trim($1)) AND invoice_id <> $2
        LIMIT 1`,
       [invoiceNumber, id]
     );
     if (dupRes.rows.length > 0) {
       throw makeAppError(
         409,
-        `Invoice number "${invoiceNumber}" already exists. Cancelled and finalized invoice numbers cannot be reused.`
+        `Invoice number "${invoiceNumber}" already exists or is permanently reserved and cannot be reused.`
       );
     }
 
@@ -2584,6 +2817,152 @@ export async function cancelInvoice(id, payloadOrReason, actor) {
     }
 
     return { ...result, replayed: false };
+  });
+}
+
+export async function deleteCancelledInvoice(id, body, actor) {
+  if (!isValidUuid(id)) {
+    throw makeAppError(404, 'Invoice not found.');
+  }
+  const idempotencyKey = parseIdempotencyKey(body?.idempotencyKey);
+  const cleanReason = String(body?.reason || '').trim();
+  if (!cleanReason) {
+    throw makeAppError(400, 'A deletion reason is mandatory.');
+  }
+  if (cleanReason.length > 500) {
+    throw makeAppError(400, 'Deletion reason cannot exceed 500 characters.');
+  }
+  if (body?.confirmPermanentDelete !== true) {
+    throw makeAppError(
+      400,
+      'You must explicitly confirm permanent deletion and non-retention eligibility.'
+    );
+  }
+  if (body?.hasFinancialObligation === true) {
+    throw makeAppError(
+      409,
+      'Invoice cannot be deleted because an outstanding refund or financial obligation exists.'
+    );
+  }
+
+  const operationType = 'INVOICE_DELETE';
+  const requestHash = hashCanonicalRequest({
+    operationType,
+    invoiceId: String(id).toLowerCase(),
+    reason: cleanReason,
+    confirmPermanentDelete: true
+  });
+
+  return withStockRetryTx(async (client) => {
+    // Lock order: company_settings -> invoices (consistent with createInvoice/updateInvoice)
+    await client.query(
+      `SELECT singleton_key FROM company_settings WHERE singleton_key = 'default' FOR UPDATE`
+    );
+
+    // Check idempotency BEFORE requiring the invoice row to still exist, so
+    // lost-response retries after successful deletion safely replay 200.
+    const replay = await checkIdempotencyTx(client, idempotencyKey, operationType, requestHash);
+    if (replay) {
+      return { ...replay, replayed: true };
+    }
+
+    const invRes = await client.query(`SELECT * FROM invoices WHERE id = $1 FOR UPDATE`, [id]);
+    if (invRes.rows.length === 0) {
+      throw makeAppError(404, 'Invoice not found.');
+    }
+    const inv = invRes.rows[0];
+
+    // Strict mandatory eligibility rules
+    if (inv.status !== 'cancelled') {
+      throw makeAppError(
+        409,
+        inv.status === 'final'
+          ? 'Active finalized invoices cannot be deleted. Cancel the invoice first and verify eligibility.'
+          : 'Only cancelled invoices can be permanently deleted through this action.'
+      );
+    }
+
+    const payCount = (
+      await client.query(`SELECT count(*)::int AS c FROM payments WHERE invoice_id = $1`, [id])
+    ).rows[0].c;
+    if (payCount > 0 || new Decimal(inv.received_amount || 0).gt(0)) {
+      throw makeAppError(
+        409,
+        'Cannot permanently delete an invoice with payment records or received amount.'
+      );
+    }
+
+    if (new Decimal(inv.total_tax || 0).gt(0)) {
+      throw makeAppError(
+        409,
+        'Tax-bearing (GST) cancelled invoices must be retained for statutory tax reporting and cannot be permanently deleted.'
+      );
+    }
+
+    const returnable = await computeReturnableState(id, client);
+    if (returnable.hasStockDeductions && new Decimal(returnable.totalRemainingQtyDisplay).gt(0)) {
+      throw makeAppError(
+        409,
+        `Cannot permanently delete invoice with unresolved stock restoration remaining (${returnable.totalRemainingQtyDisplay} KGS). Complete goods return or stock restoration first.`
+      );
+    }
+
+    const hadStockMovements =
+      (await client.query(`SELECT count(*)::int AS c FROM stock_movements WHERE invoice_id = $1`, [id])).rows[0].c > 0;
+
+    // 1. Freeze permanent identity & number reservation (never deleted/reused)
+    await client.query(
+      `UPDATE invoice_identities
+          SET state = 'deleted',
+              original_invoice_date = $2::date,
+              original_grand_total = $3,
+              original_total_tax = $4,
+              had_stock_movements = $5,
+              deleted_reason = $6,
+              deleted_by = $7,
+              deleted_at = now()
+        WHERE invoice_id = $1 AND state = 'active'`,
+      [
+        id,
+        toDateOnly(inv.invoice_date),
+        new Decimal(inv.grand_total || 0).toFixed(2),
+        new Decimal(inv.total_tax || 0).toFixed(2),
+        hadStockMovements,
+        cleanReason,
+        actor || 'admin'
+      ]
+    );
+
+    // 2. Remove dependent share links & line items (stock_movements stays 100% intact!)
+    await client.query(`DELETE FROM share_tokens WHERE invoice_id = $1`, [id]);
+    await client.query(`DELETE FROM invoice_items WHERE invoice_id = $1`, [id]);
+
+    // 3. Permanently delete the invoice row (does NOT touch customers, stock_qty, or next_invoice_number)
+    await client.query(`DELETE FROM invoices WHERE id = $1`, [id]);
+
+    // 4. Minimal deletion audit entry
+    await insertAuditTx(client, {
+      actor,
+      action: 'INVOICE_PERMANENTLY_DELETED',
+      entityType: 'invoice',
+      entityId: id,
+      details: `Permanently deleted cancelled erroneous/test Invoice #${inv.invoice_number} (total ₹ ${new Decimal(inv.grand_total || 0).toFixed(2)}, hadStockMovements=${hadStockMovements}). Number permanently reserved. Reason: ${cleanReason}`
+    });
+
+    const summary = {
+      deleted: true,
+      invoiceId: id,
+      invoiceNumber: inv.invoice_number,
+      hadStockMovements
+    };
+
+    await client.query(
+      `INSERT INTO stock_idempotency (idempotency_key, operation_type, request_hash, result_summary, actor)
+       VALUES ($1, $2, $3, $4::jsonb, $5)`,
+      [idempotencyKey, operationType, requestHash, JSON.stringify(summary), actor || 'admin']
+    );
+
+    return { ...summary, replayed: false };
   });
 }
 

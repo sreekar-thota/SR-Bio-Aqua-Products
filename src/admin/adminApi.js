@@ -105,6 +105,11 @@ export const adminApi = {
       method: 'POST',
       body: JSON.stringify(payload)
     }),
+  undoLastAddStock: (payload) =>
+    apiFetch('/api/admin/stock/undo-add', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    }),
   updateStockThreshold: (productId, lowStockThreshold) =>
     apiFetch(`/api/admin/stock/${productId}/threshold`, {
       method: 'PUT',
@@ -132,6 +137,11 @@ export const adminApi = {
     apiFetch(`/api/admin/invoices/${id}/cancel`, {
       method: 'POST',
       body: JSON.stringify(typeof payload === 'string' ? { reason: payload } : payload)
+    }),
+  deleteInvoice: (id, payload) =>
+    apiFetch(`/api/admin/invoices/${id}`, {
+      method: 'DELETE',
+      body: JSON.stringify(payload)
     }),
 
   createShareToken: (id, expiresInDays = 7) =>

@@ -340,16 +340,268 @@ CREATE INDEX IF NOT EXISTS idx_revoked_sessions_expires_at
   ON revoked_sessions (expires_at);
 
 -- ----------------------------------------------------------------------------
+-- 10b. invoice_identities (permanent identity & deleted number reservation)
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS invoice_identities (
+  invoice_id UUID PRIMARY KEY,
+  invoice_number TEXT NOT NULL CHECK (length(trim(invoice_number)) > 0),
+  invoice_number_normalized TEXT GENERATED ALWAYS AS (lower(trim(invoice_number))) STORED,
+  CONSTRAINT uq_invoice_identities_number_normalized UNIQUE (invoice_number_normalized),
+  state TEXT NOT NULL DEFAULT 'active' CHECK (state IN ('active', 'deleted')),
+  original_invoice_date DATE,
+  original_grand_total NUMERIC(16, 2),
+  original_total_tax NUMERIC(16, 2),
+  had_stock_movements BOOLEAN NOT NULL DEFAULT false,
+  deleted_reason TEXT NOT NULL DEFAULT '',
+  deleted_by TEXT NOT NULL DEFAULT '',
+  deleted_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CONSTRAINT chk_invoice_identities_deleted_meta CHECK (
+    state <> 'deleted'
+    OR (
+      deleted_at IS NOT NULL
+      AND length(trim(deleted_reason)) > 0
+      AND length(trim(deleted_by)) > 0
+    )
+  )
+);
+
+CREATE INDEX IF NOT EXISTS idx_invoice_identities_state
+  ON invoice_identities (state);
+
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'public.invoices'::regclass
+      AND conname = 'fk_invoices_identity'
+  ) THEN
+    ALTER TABLE invoices
+      ADD CONSTRAINT fk_invoices_identity
+      FOREIGN KEY (id) REFERENCES invoice_identities(invoice_id) ON DELETE RESTRICT;
+  END IF;
+END $$;
+
+CREATE OR REPLACE FUNCTION guard_invoice_identities_insert()
+RETURNS TRIGGER AS $$
+BEGIN
+  IF NEW.state <> 'active' THEN
+    RAISE EXCEPTION 'New invoice identities must start in active state';
+  END IF;
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_guard_invoice_identities_insert ON invoice_identities;
+CREATE TRIGGER trg_guard_invoice_identities_insert
+  BEFORE INSERT ON invoice_identities
+  FOR EACH ROW EXECUTE FUNCTION guard_invoice_identities_insert();
+
+CREATE OR REPLACE FUNCTION guard_invoice_identities()
+RETURNS TRIGGER AS $$
+DECLARE
+  inv RECORD;
+  v_deducted NUMERIC(16, 3);
+  v_restored NUMERIC(16, 3);
+  v_has_movements BOOLEAN;
+BEGIN
+  IF NEW.invoice_id <> OLD.invoice_id THEN
+    RAISE EXCEPTION 'invoice_identities.invoice_id cannot be changed';
+  END IF;
+  IF OLD.state = 'deleted' THEN
+    RAISE EXCEPTION 'Deleted invoice identity % is permanently immutable', OLD.invoice_id;
+  END IF;
+  IF OLD.state = 'active' AND NEW.state = 'deleted' THEN
+    IF NEW.invoice_number <> OLD.invoice_number THEN
+      RAISE EXCEPTION 'Cannot change invoice_number while transitioning identity % to deleted', OLD.invoice_id;
+    END IF;
+    SELECT id, status, invoice_date, grand_total, total_tax, received_amount
+      INTO inv
+      FROM invoices
+     WHERE id = OLD.invoice_id
+     FOR UPDATE;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'Cannot transition identity % to deleted: live invoice does not exist', OLD.invoice_id;
+    END IF;
+    IF inv.status <> 'cancelled' THEN
+      RAISE EXCEPTION 'Cannot delete invoice %: status must be cancelled (got %)', OLD.invoice_id, inv.status;
+    END IF;
+    IF inv.received_amount <> 0 THEN
+      RAISE EXCEPTION 'Cannot delete invoice %: received_amount must be 0', OLD.invoice_id;
+    END IF;
+    IF inv.total_tax <> 0 THEN
+      RAISE EXCEPTION 'Cannot delete tax-bearing invoice %: total_tax must be 0', OLD.invoice_id;
+    END IF;
+    IF EXISTS (SELECT 1 FROM payments WHERE invoice_id = OLD.invoice_id) THEN
+      RAISE EXCEPTION 'Cannot delete invoice %: payment records exist', OLD.invoice_id;
+    END IF;
+    SELECT
+      COALESCE(SUM(CASE WHEN movement_type = 'INVOICE_DEDUCTION' THEN -quantity_delta ELSE 0 END), 0),
+      COALESCE(SUM(CASE WHEN movement_type IN ('GOODS_RETURN_RESTORE', 'INVOICE_CANCEL_RESTORE') THEN quantity_delta ELSE 0 END), 0),
+      COUNT(*) > 0
+      INTO v_deducted, v_restored, v_has_movements
+      FROM stock_movements
+     WHERE invoice_id = OLD.invoice_id;
+    IF v_deducted > v_restored THEN
+      RAISE EXCEPTION 'Cannot delete invoice %: unresolved stock restoration remaining (% KGS)',
+        OLD.invoice_id, (v_deducted - v_restored);
+    END IF;
+    IF NEW.original_invoice_date IS DISTINCT FROM inv.invoice_date
+       OR NEW.original_grand_total IS DISTINCT FROM inv.grand_total
+       OR NEW.original_total_tax IS DISTINCT FROM inv.total_tax
+       OR NEW.had_stock_movements IS DISTINCT FROM v_has_movements THEN
+      RAISE EXCEPTION 'Tombstone metadata does not match live invoice %', OLD.invoice_id;
+    END IF;
+    IF NEW.deleted_at IS NULL
+       OR length(trim(COALESCE(NEW.deleted_reason, ''))) = 0
+       OR length(trim(COALESCE(NEW.deleted_by, ''))) = 0 THEN
+      RAISE EXCEPTION 'Valid deletion reason, actor, and timestamp are required for invoice %', OLD.invoice_id;
+    END IF;
+  END IF;
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_guard_invoice_identities ON invoice_identities;
+CREATE TRIGGER trg_guard_invoice_identities
+  BEFORE UPDATE ON invoice_identities
+  FOR EACH ROW EXECUTE FUNCTION guard_invoice_identities();
+
+CREATE OR REPLACE FUNCTION check_deleted_identity_no_live_invoice()
+RETURNS TRIGGER AS $$
+BEGIN
+  IF NEW.state = 'deleted' AND EXISTS (SELECT 1 FROM invoices WHERE id = NEW.invoice_id) THEN
+    RAISE EXCEPTION 'Inconsistent state at commit: identity % is marked deleted while live invoice still exists', NEW.invoice_id;
+  END IF;
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_check_deleted_identity_no_live_invoice ON invoice_identities;
+CREATE CONSTRAINT TRIGGER trg_check_deleted_identity_no_live_invoice
+  AFTER UPDATE ON invoice_identities
+  DEFERRABLE INITIALLY DEFERRED
+  FOR EACH ROW EXECUTE FUNCTION check_deleted_identity_no_live_invoice();
+
+CREATE OR REPLACE FUNCTION guard_invoice_delete()
+RETURNS TRIGGER AS $$
+DECLARE
+  id_state TEXT;
+BEGIN
+  SELECT state INTO id_state
+    FROM invoice_identities
+   WHERE invoice_id = OLD.id
+   FOR SHARE;
+  IF NOT FOUND OR id_state <> 'deleted' THEN
+    RAISE EXCEPTION 'Cannot delete invoice % directly: identity must first transition to deleted after passing eligibility checks', OLD.id;
+  END IF;
+  RETURN OLD;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_guard_invoice_delete ON invoices;
+CREATE TRIGGER trg_guard_invoice_delete
+  BEFORE DELETE ON invoices
+  FOR EACH ROW EXECUTE FUNCTION guard_invoice_delete();
+
+CREATE OR REPLACE FUNCTION sync_invoice_identity_insert()
+RETURNS TRIGGER AS $$
+BEGIN
+  INSERT INTO invoice_identities (invoice_id, invoice_number, state)
+  VALUES (NEW.id, NEW.invoice_number, 'active');
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_sync_invoice_identity_insert ON invoices;
+CREATE TRIGGER trg_sync_invoice_identity_insert
+  BEFORE INSERT ON invoices
+  FOR EACH ROW EXECUTE FUNCTION sync_invoice_identity_insert();
+
+CREATE OR REPLACE FUNCTION sync_invoice_identity_update()
+RETURNS TRIGGER AS $$
+BEGIN
+  IF lower(trim(NEW.invoice_number)) <> lower(trim(OLD.invoice_number))
+     OR NEW.invoice_number <> OLD.invoice_number THEN
+    UPDATE invoice_identities
+       SET invoice_number = NEW.invoice_number
+     WHERE invoice_id = NEW.id
+       AND state = 'active';
+  END IF;
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_sync_invoice_identity_update ON invoices;
+CREATE TRIGGER trg_sync_invoice_identity_update
+  BEFORE UPDATE OF invoice_number ON invoices
+  FOR EACH ROW EXECUTE FUNCTION sync_invoice_identity_update();
+
+CREATE OR REPLACE FUNCTION validate_stock_movement_active_invoice()
+RETURNS TRIGGER AS $$
+DECLARE
+  live_id UUID;
+  id_state TEXT;
+BEGIN
+  IF NEW.invoice_id IS NOT NULL THEN
+    SELECT id INTO live_id FROM invoices WHERE id = NEW.invoice_id FOR SHARE;
+    IF NOT FOUND THEN
+      SELECT state INTO id_state FROM invoice_identities WHERE invoice_id = NEW.invoice_id;
+      IF id_state = 'deleted' THEN
+        RAISE EXCEPTION 'Cannot insert stock movement referencing deleted invoice identity %', NEW.invoice_id;
+      END IF;
+      RAISE EXCEPTION 'Cannot insert stock movement: live invoice % does not exist', NEW.invoice_id;
+    END IF;
+    SELECT state INTO id_state FROM invoice_identities WHERE invoice_id = NEW.invoice_id FOR SHARE;
+    IF NOT FOUND OR id_state <> 'active' THEN
+      RAISE EXCEPTION 'Cannot insert stock movement referencing inactive or deleted invoice identity %', NEW.invoice_id;
+    END IF;
+  END IF;
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION validate_stock_add_reversal()
+RETURNS TRIGGER AS $$
+DECLARE
+  orig RECORD;
+BEGIN
+  IF NEW.movement_type = 'STOCK_ADD_REVERSAL' THEN
+    SELECT id, product_id, movement_type, quantity_delta
+      INTO orig
+      FROM stock_movements
+     WHERE id = NEW.reversed_movement_id;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'Referenced movement % does not exist', NEW.reversed_movement_id;
+    END IF;
+    IF orig.movement_type <> 'STOCK_IN' THEN
+      RAISE EXCEPTION 'Only STOCK_IN movements can be reversed via STOCK_ADD_REVERSAL (got %)', orig.movement_type;
+    END IF;
+    IF orig.product_id <> NEW.product_id THEN
+      RAISE EXCEPTION 'Reversal product_id does not match original STOCK_IN movement product_id';
+    END IF;
+    IF NEW.quantity_delta <> (-orig.quantity_delta) THEN
+      RAISE EXCEPTION 'Reversal quantity_delta (%) must be exact opposite of original STOCK_IN quantity_delta (%)',
+        NEW.quantity_delta, orig.quantity_delta;
+    END IF;
+  END IF;
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+-- ----------------------------------------------------------------------------
 -- 11. stock_movements (immutable append-only stock movement ledger)
 -- ----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS stock_movements (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   product_id UUID NOT NULL REFERENCES products(id) ON DELETE RESTRICT,
-  invoice_id UUID REFERENCES invoices(id) ON DELETE RESTRICT,
+  invoice_id UUID REFERENCES invoice_identities(invoice_id) ON DELETE RESTRICT,
   invoice_number TEXT NOT NULL DEFAULT '',
   return_operation_id UUID,
+  reversed_movement_id UUID REFERENCES stock_movements(id) ON DELETE RESTRICT,
   movement_type TEXT NOT NULL CHECK (movement_type IN (
     'STOCK_IN',
+    'STOCK_ADD_REVERSAL',
     'INVOICE_DEDUCTION',
     'INVOICE_CANCEL_RESTORE',
     'GOODS_RETURN_RESTORE',
@@ -369,26 +621,35 @@ CREATE TABLE IF NOT EXISTS stock_movements (
   CONSTRAINT chk_stock_direction CHECK (
     (movement_type IN ('STOCK_IN', 'INVOICE_CANCEL_RESTORE', 'GOODS_RETURN_RESTORE', 'ADJUSTMENT_IN') AND quantity_delta > 0)
     OR
-    (movement_type IN ('INVOICE_DEDUCTION', 'ADJUSTMENT_OUT') AND quantity_delta < 0)
+    (movement_type IN ('STOCK_ADD_REVERSAL', 'INVOICE_DEDUCTION', 'ADJUSTMENT_OUT') AND quantity_delta < 0)
   ),
   CONSTRAINT chk_stock_invoice_ref CHECK (
     (movement_type IN ('INVOICE_DEDUCTION', 'INVOICE_CANCEL_RESTORE', 'GOODS_RETURN_RESTORE') AND invoice_id IS NOT NULL)
     OR
-    (movement_type IN ('STOCK_IN', 'ADJUSTMENT_IN', 'ADJUSTMENT_OUT') AND invoice_id IS NULL)
+    (movement_type IN ('STOCK_IN', 'STOCK_ADD_REVERSAL', 'ADJUSTMENT_IN', 'ADJUSTMENT_OUT') AND invoice_id IS NULL)
   ),
   CONSTRAINT chk_stock_reason_required CHECK (
-    movement_type NOT IN ('ADJUSTMENT_IN', 'ADJUSTMENT_OUT', 'INVOICE_CANCEL_RESTORE', 'GOODS_RETURN_RESTORE')
+    movement_type NOT IN ('STOCK_ADD_REVERSAL', 'ADJUSTMENT_IN', 'ADJUSTMENT_OUT', 'INVOICE_CANCEL_RESTORE', 'GOODS_RETURN_RESTORE')
     OR length(trim(reason)) > 0
   ),
   CONSTRAINT chk_stock_return_op CHECK (
     movement_type NOT IN ('INVOICE_CANCEL_RESTORE', 'GOODS_RETURN_RESTORE')
     OR return_operation_id IS NOT NULL
+  ),
+  CONSTRAINT chk_stock_reversal_ref CHECK (
+    (movement_type = 'STOCK_ADD_REVERSAL' AND reversed_movement_id IS NOT NULL)
+    OR
+    (movement_type <> 'STOCK_ADD_REVERSAL' AND reversed_movement_id IS NULL)
   )
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS uq_stock_movements_invoice_deduction
   ON stock_movements (invoice_id, product_id)
   WHERE movement_type = 'INVOICE_DEDUCTION';
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_stock_movements_reversed_movement
+  ON stock_movements (reversed_movement_id)
+  WHERE movement_type = 'STOCK_ADD_REVERSAL';
 
 CREATE INDEX IF NOT EXISTS idx_stock_movements_product_created
   ON stock_movements (product_id, created_at DESC);
@@ -401,6 +662,16 @@ CREATE INDEX IF NOT EXISTS idx_stock_movements_return_op
   ON stock_movements (return_operation_id)
   WHERE return_operation_id IS NOT NULL;
 
+DROP TRIGGER IF EXISTS trg_validate_stock_movement_active_invoice ON stock_movements;
+CREATE TRIGGER trg_validate_stock_movement_active_invoice
+  BEFORE INSERT ON stock_movements
+  FOR EACH ROW EXECUTE FUNCTION validate_stock_movement_active_invoice();
+
+DROP TRIGGER IF EXISTS trg_validate_stock_add_reversal ON stock_movements;
+CREATE TRIGGER trg_validate_stock_add_reversal
+  BEFORE INSERT ON stock_movements
+  FOR EACH ROW EXECUTE FUNCTION validate_stock_add_reversal();
+
 -- ----------------------------------------------------------------------------
 -- 12. stock_idempotency (immutable idempotency registry)
 -- ----------------------------------------------------------------------------
@@ -408,11 +679,13 @@ CREATE TABLE IF NOT EXISTS stock_idempotency (
   idempotency_key TEXT PRIMARY KEY CHECK (length(trim(idempotency_key)) BETWEEN 8 AND 160),
   operation_type TEXT NOT NULL CHECK (operation_type IN (
     'STOCK_IN',
+    'STOCK_ADD_REVERSAL',
     'ADJUSTMENT_IN',
     'ADJUSTMENT_OUT',
     'INVOICE_FINALIZE',
     'INVOICE_CANCEL_RESTORE',
-    'GOODS_RETURN_RESTORE'
+    'GOODS_RETURN_RESTORE',
+    'INVOICE_DELETE'
   )),
   request_hash TEXT NOT NULL CHECK (length(request_hash) = 64),
   result_summary JSONB NOT NULL,

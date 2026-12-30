@@ -222,6 +222,17 @@
   color: #7a1c1c;
 }
 
+.admin-btn-icon-danger {
+  color: #9e1b1b;
+  border-color: #e5a3a3;
+}
+
+.admin-btn-icon-danger:hover:not(:disabled) {
+  background-color: #fff0f0;
+  color: #7a1c1c;
+  border-color: #cf6f6f;
+}
+
 /* Cards & Grids */
 .admin-card {
   background-color: #ffffff;

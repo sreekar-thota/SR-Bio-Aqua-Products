@@ -30,6 +30,7 @@ import {
   listStock,
   addStock,
   adjustStock,
+  undoLastAddStock,
   updateLowStockThreshold,
   listStockMovements,
   listInvoices,
@@ -40,6 +41,7 @@ import {
   getInvoiceReturnable,
   recordGoodsReturn,
   cancelInvoice,
+  deleteCancelledInvoice,
   createShareToken,
   revokeShareToken,
   getSharedInvoiceByToken,
@@ -424,6 +426,13 @@ export async function handleApiRequest(req, res) {
       return true;
     }
 
+    if (invMatch && method === 'DELETE') {
+      const body = await readJsonBody(req);
+      const result = await deleteCancelledInvoice(invMatch[1], body, actor);
+      sendJson(res, 200, result);
+      return true;
+    }
+
     // Record payment update
     const payMatch = pathname.match(/^\/api\/admin\/invoices\/([A-Za-z0-9-]+)\/payment$/);
     if (payMatch && method === 'POST') {
@@ -537,6 +546,13 @@ export async function handleApiRequest(req, res) {
     if (pathname === '/api/admin/stock/adjust' && method === 'POST') {
       const body = await readJsonBody(req);
       const result = await adjustStock(body, actor);
+      sendJson(res, result.replayed ? 200 : 201, result);
+      return true;
+    }
+
+    if (pathname === '/api/admin/stock/undo-add' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const result = await undoLastAddStock(body, actor);
       sendJson(res, result.replayed ? 200 : 201, result);
       return true;
     }
