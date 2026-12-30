@@ -6,6 +6,82 @@ import { calculateInvoice } from '../src/invoice/calculations.js';
 Decimal.set({ precision: 20, rounding: Decimal.ROUND_HALF_UP });
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/;
+const DECIMAL_3_RE = /^\d+(\.\d{1,3})?$/;
+const IDEM_KEY_RE = /^[A-Za-z0-9:._-]{8,160}$/;
+const NUMERIC_16_3_MAX = new Decimal('9999999999999.999');
+const VALID_MOVEMENT_TYPES = new Set([
+  'STOCK_IN',
+  'INVOICE_DEDUCTION',
+  'INVOICE_CANCEL_RESTORE',
+  'GOODS_RETURN_RESTORE',
+  'ADJUSTMENT_IN',
+  'ADJUSTMENT_OUT'
+]);
+
+function getStockStatus(stockQty, lowStockThreshold) {
+  const qty = new Decimal(stockQty || 0);
+  const thr = new Decimal(lowStockThreshold || 0);
+  if (qty.lt(0)) return 'Stock Shortage';
+  if (qty.eq(0)) return 'Out of Stock';
+  if (qty.gt(0) && qty.lte(thr)) return 'Low Stock';
+  return 'In Stock';
+}
+
+function parseStrictKgDecimal(raw, label, { allowZero = false } = {}) {
+  if (raw === '' || raw === null || raw === undefined) {
+    throw makeAppError(400, `${label} is required.`);
+  }
+  const str = typeof raw === 'number' ? (Number.isFinite(raw) ? raw.toString() : 'INVALID') : String(raw).trim();
+  if (!DECIMAL_3_RE.test(str)) {
+    throw makeAppError(
+      400,
+      `${label} must be a non-negative number with at most 3 decimal places (e.g. 10.500).`
+    );
+  }
+  const dec = new Decimal(str);
+  if (!dec.isFinite() || dec.gt(NUMERIC_16_3_MAX)) {
+    throw makeAppError(400, `${label} exceeds the supported numeric limit.`);
+  }
+  if (!allowZero && dec.lte(0)) {
+    throw makeAppError(400, `${label} must be greater than zero.`);
+  }
+  return dec.toDecimalPlaces(3);
+}
+
+function parseIdempotencyKey(raw) {
+  const key = String(raw || '').trim();
+  if (!IDEM_KEY_RE.test(key)) {
+    throw makeAppError(
+      400,
+      'A valid idempotencyKey (8–160 chars: letters, numbers, :, ., _, -) is required.'
+    );
+  }
+  return key;
+}
+
+function hashCanonicalRequest(payload) {
+  return crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+}
+
+async function withStockRetryTx(callback, maxAttempts = 3) {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await withTransaction(callback);
+    } catch (err) {
+      const idemRace =
+        err?.code === '23505' &&
+        (err?.constraint === 'stock_idempotency_pkey' || err?.constraint === 'stock_movements_idempotency_key_key');
+      if (idemRace && attempt < maxAttempts) {
+        continue;
+      }
+      if ((err?.code === '40001' || err?.code === '40P01') && attempt < maxAttempts) {
+        continue;
+      }
+      throw err;
+    }
+  }
+}
 
 export function isValidUuid(value) {
   return UUID_RE.test(String(value || '').trim());
@@ -92,6 +168,8 @@ function mapCustomerRow(row) {
 }
 
 function mapProductRow(row) {
+  const stockDec = new Decimal(row.stock_qty ?? 0).toDecimalPlaces(3);
+  const thrDec = new Decimal(row.low_stock_threshold ?? 0).toDecimalPlaces(3);
   return {
     id: row.id,
     catalogKey: row.catalog_key || null,
@@ -101,8 +179,58 @@ function mapProductRow(row) {
     unit: row.unit,
     rate: row.rate === null || row.rate === undefined ? '' : num(row.rate, 0),
     taxRate: num(row.tax_rate, 0),
+    stockQty: num(stockDec.toFixed(3), 0),
+    stockQtyDisplay: stockDec.toFixed(3),
+    lowStockThreshold: num(thrDec.toFixed(3), 0),
+    lowStockThresholdDisplay: thrDec.toFixed(3),
+    stockStatus: getStockStatus(stockDec, thrDec),
     active: Boolean(row.active),
     updatedAt: toIsoString(row.updated_at)
+  };
+}
+
+function mapStockItemRow(row) {
+  const stockDec = new Decimal(row.stock_qty ?? 0).toDecimalPlaces(3);
+  const thrDec = new Decimal(row.low_stock_threshold ?? 0).toDecimalPlaces(3);
+  return {
+    productId: row.id,
+    catalogKey: row.catalog_key || null,
+    name: row.name,
+    hsn: row.hsn,
+    unit: row.unit,
+    stockQty: num(stockDec.toFixed(3), 0),
+    stockQtyDisplay: stockDec.toFixed(3),
+    lowStockThreshold: num(thrDec.toFixed(3), 0),
+    lowStockThresholdDisplay: thrDec.toFixed(3),
+    status: getStockStatus(stockDec, thrDec),
+    updatedAt: toIsoString(row.updated_at)
+  };
+}
+
+function mapStockMovementRow(row) {
+  const deltaDec = new Decimal(row.quantity_delta).toDecimalPlaces(3);
+  const prevDec = new Decimal(row.previous_balance).toDecimalPlaces(3);
+  const nextDec = new Decimal(row.new_balance).toDecimalPlaces(3);
+  return {
+    id: row.id,
+    productId: row.product_id,
+    productName: row.product_name || '',
+    catalogKey: row.catalog_key || null,
+    invoiceId: row.invoice_id || null,
+    invoiceNumber: row.invoice_number || '',
+    returnOperationId: row.return_operation_id || null,
+    movementType: row.movement_type,
+    quantityDelta: num(deltaDec.toFixed(3), 0),
+    quantityDeltaDisplay: deltaDec.toFixed(3),
+    previousBalance: num(prevDec.toFixed(3), 0),
+    previousBalanceDisplay: prevDec.toFixed(3),
+    newBalance: num(nextDec.toFixed(3), 0),
+    newBalanceDisplay: nextDec.toFixed(3),
+    unit: row.unit,
+    actor: row.actor,
+    reason: row.reason,
+    idempotencyKey: row.idempotency_key,
+    createdAt: toIsoString(row.created_at)
   };
 }
 
@@ -163,6 +291,7 @@ function mapInvoiceRow(row, items = [], activeShareLinks = undefined) {
       requiresStatutoryReview: Boolean(row.requires_statutory_review)
     },
     settingsSnapshot: row.settings_snapshot || null,
+    stockDeductedAt: toIsoString(row.stock_deducted_at),
     createdAt: toIsoString(row.created_at),
     updatedAt: toIsoString(row.updated_at),
     finalizedAt: toIsoString(row.finalized_at),
@@ -229,6 +358,53 @@ function parseNonNegativeFinite(raw, fieldLabel, { allowEmpty = true } = {}) {
   return n;
 }
 
+function parseDraftQuantity(raw, fieldLabel) {
+  if (raw === '' || raw === null || raw === undefined) return 0;
+  const str = typeof raw === 'number' ? (Number.isFinite(raw) ? raw.toString() : 'INVALID') : String(raw).trim();
+  if (str === '') return 0;
+  if (!DECIMAL_3_RE.test(str)) {
+    throw makeAppError(
+      400,
+      `${fieldLabel} must be a non-negative number with at most 3 decimal places (e.g. 10.500).`
+    );
+  }
+  const dec = new Decimal(str);
+  if (!dec.isFinite() || dec.gt(NUMERIC_16_3_MAX)) {
+    throw makeAppError(400, `${fieldLabel} exceeds the supported numeric limit.`);
+  }
+  return dec.toDecimalPlaces(3).toNumber();
+}
+
+function buildStockWarning(prodRow, availableDec, requestedDec) {
+  const newBalDec = availableDec.minus(requestedDec).toDecimalPlaces(3);
+  const existingShortageDec = availableDec.lt(0) ? availableDec.abs().toDecimalPlaces(3) : new Decimal(0);
+  const totalShortageDec = requestedDec.gt(availableDec)
+    ? requestedDec.minus(availableDec).toDecimalPlaces(3)
+    : new Decimal(0);
+  const additionalShortageDec = totalShortageDec.minus(existingShortageDec).toDecimalPlaces(3);
+  if (totalShortageDec.lte(0)) return null;
+  const thrDec = new Decimal(prodRow.low_stock_threshold ?? 0).toDecimalPlaces(3);
+  return {
+    productId: prodRow.id,
+    catalogKey: prodRow.catalog_key || null,
+    productName: prodRow.name,
+    unit: 'KGS',
+    availableQty: num(availableDec.toFixed(3), 0),
+    availableQtyDisplay: availableDec.toFixed(3),
+    requestedQty: num(requestedDec.toFixed(3), 0),
+    requestedQtyDisplay: requestedDec.toFixed(3),
+    existingShortage: num(existingShortageDec.toFixed(3), 0),
+    existingShortageDisplay: existingShortageDec.toFixed(3),
+    totalShortage: num(totalShortageDec.toFixed(3), 0),
+    totalShortageDisplay: totalShortageDec.toFixed(3),
+    additionalShortage: num(additionalShortageDec.toFixed(3), 0),
+    additionalShortageDisplay: additionalShortageDec.toFixed(3),
+    newBalance: num(newBalDec.toFixed(3), 0),
+    newBalanceDisplay: newBalDec.toFixed(3),
+    status: getStockStatus(newBalDec, thrDec)
+  };
+}
+
 function buildSanitizedInvoice(raw, settings) {
   const status = raw?.status === 'final' ? 'final' : 'draft';
   const isFinal = status === 'final';
@@ -248,39 +424,65 @@ function buildSanitizedInvoice(raw, settings) {
         address: String(raw?.shipTo?.address || '').trim()
       };
 
-  const items = Array.isArray(raw?.items)
-    ? raw.items
-        .map((it, idx) => {
-          const name = String(it?.name || '').trim();
-          if (!name) return null;
-          const rowNo = idx + 1;
-          const hsn = String(it?.hsn ?? '').trim();
-          const quantity = parseNonNegativeFinite(it?.quantity, `Quantity for item #${rowNo} (${name})`);
-          const rate = parseNonNegativeFinite(it?.rate, `Rate for item #${rowNo} (${name})`);
-          const taxRate = parseNonNegativeFinite(it?.taxRate, `Tax rate for item #${rowNo} (${name})`);
-          if (taxRate > 100) {
-            throw makeAppError(400, `Tax rate for item #${rowNo} (${name}) cannot exceed 100%.`);
-          }
-          if (isFinal) {
-            if (!hsn) {
-              throw makeAppError(400, `HSN code is required for item #${rowNo} (${name}) before finalizing.`);
-            }
-            if (quantity <= 0) {
-              throw makeAppError(400, `Quantity must be greater than zero for item #${rowNo} (${name}) before finalizing.`);
-            }
-          }
-          return {
-            name,
-            description: String(it?.description || '').trim(),
-            hsn,
-            quantity,
-            unit: String(it?.unit || 'KGS').trim().toUpperCase(),
-            rate,
-            taxRate
-          };
-        })
-        .filter(Boolean)
-    : [];
+  const rawItems = Array.isArray(raw?.items) ? raw.items : [];
+  const items = [];
+  for (let idx = 0; idx < rawItems.length; idx++) {
+    const it = rawItems[idx];
+    const rowNo = idx + 1;
+    const rawProductId = String(it?.productId ?? '').trim();
+    const rawName = String(it?.name || '').trim();
+    const hasAnyContent =
+      Boolean(rawProductId) ||
+      Boolean(rawName) ||
+      (it?.quantity !== '' && it?.quantity !== null && it?.quantity !== undefined) ||
+      (it?.rate !== '' && it?.rate !== null && it?.rate !== undefined);
+
+    if (!hasAnyContent) continue;
+
+    let productId = null;
+    if (rawProductId) {
+      if (!isValidUuid(rawProductId)) {
+        throw makeAppError(400, `Item #${rowNo} has an invalid productId UUID.`);
+      }
+      productId = rawProductId.toLowerCase();
+    } else if (isFinal) {
+      throw makeAppError(
+        400,
+        `Item #${rowNo}${rawName ? ` (${rawName})` : ''} must be linked to one of the five catalogue products before finalizing.`
+      );
+    } else if (!rawName) {
+      continue;
+    }
+
+    const label = rawName || `item #${rowNo}`;
+    const hsn = String(it?.hsn ?? '').trim();
+    const unit = String(it?.unit || 'KGS').trim().toUpperCase();
+    const quantity = isFinal
+      ? parseStrictKgDecimal(it?.quantity, `Quantity for item #${rowNo} (${label})`, { allowZero: false }).toNumber()
+      : parseDraftQuantity(it?.quantity, `Quantity for item #${rowNo} (${label})`);
+    const rate = parseNonNegativeFinite(it?.rate, `Rate for item #${rowNo} (${label})`);
+    const taxRate = parseNonNegativeFinite(it?.taxRate, `Tax rate for item #${rowNo} (${label})`);
+    if (taxRate > 100) {
+      throw makeAppError(400, `Tax rate for item #${rowNo} (${label}) cannot exceed 100%.`);
+    }
+    if (isFinal && unit !== 'KGS') {
+      throw makeAppError(400, `Unit for item #${rowNo} (${label}) must be KGS.`);
+    }
+    if (!isFinal && productId && unit !== 'KGS') {
+      throw makeAppError(400, `Unit for item #${rowNo} (${label}) must be KGS.`);
+    }
+
+    items.push({
+      productId,
+      name: rawName,
+      description: String(it?.description || '').trim(),
+      hsn,
+      quantity,
+      unit,
+      rate,
+      taxRate
+    });
+  }
 
   const rawInvNo = String(raw?.invoiceNumber ?? '').trim();
   const invoiceDate = String(raw?.invoiceDate || '').trim() || new Date().toISOString().slice(0, 10);
@@ -291,18 +493,6 @@ function buildSanitizedInvoice(raw, settings) {
     .toDecimalPlaces(2, Decimal.ROUND_HALF_UP)
     .toNumber();
 
-  const calc = calculateInvoice(
-    { billTo, items, receivedAmount },
-    settings.state || 'Andhra Pradesh'
-  );
-
-  if (isFinal && new Decimal(receivedAmount).gt(new Decimal(calc.grandTotal))) {
-    throw makeAppError(
-      400,
-      `Received amount (₹ ${receivedAmount}) cannot exceed the grand total (₹ ${calc.grandTotal}).`
-    );
-  }
-
   return {
     invoiceNumber: rawInvNo,
     invoiceDate,
@@ -311,10 +501,162 @@ function buildSanitizedInvoice(raw, settings) {
     billTo,
     shipToSameAsBill,
     shipTo,
+    items,
     receivedAmount,
-    status,
-    calc
+    status
   };
+}
+
+function finalizeInvoicePayload(sanitized, settings) {
+  const calc = calculateInvoice(
+    { billTo: sanitized.billTo, items: sanitized.items, receivedAmount: sanitized.receivedAmount },
+    settings.state || 'Andhra Pradesh'
+  );
+
+  if (sanitized.status === 'final' && new Decimal(sanitized.receivedAmount).gt(new Decimal(calc.grandTotal))) {
+    throw makeAppError(
+      400,
+      `Received amount (₹ ${sanitized.receivedAmount}) cannot exceed the grand total (₹ ${calc.grandTotal}).`
+    );
+  }
+  return calc;
+}
+
+function buildInvoiceFinalizeHash({ mode, invoiceId, sanitized, rawBody }) {
+  const normalizedItems = sanitized.items.map((it) => ({
+    productId: it.productId || null,
+    description: it.description || '',
+    quantity: new Decimal(it.quantity).toDecimalPlaces(3).toFixed(3),
+    unit: it.unit,
+    rate: new Decimal(it.rate).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toFixed(2),
+    taxRate: new Decimal(it.taxRate).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toFixed(2)
+  }));
+  const invNoRaw = sanitized.invoiceNumber;
+  const invNoKey = !invNoRaw || invNoRaw.toUpperCase() === 'AUTO' ? 'AUTO' : invNoRaw;
+  return hashCanonicalRequest({
+    operationType: 'INVOICE_FINALIZE',
+    mode,
+    invoiceId: invoiceId ? String(invoiceId).toLowerCase() : null,
+    invoiceNumber: invNoKey,
+    invoiceDate: sanitized.invoiceDate,
+    dueDate: sanitized.dueDate || null,
+    vehicleNumber: sanitized.vehicleNumber || '',
+    billTo: sanitized.billTo,
+    shipToSameAsBill: sanitized.shipToSameAsBill,
+    shipTo: sanitized.shipTo,
+    receivedAmount: new Decimal(sanitized.receivedAmount).toFixed(2),
+    paymentMode: String(rawBody?.paymentMode || ''),
+    paymentReference: String(rawBody?.paymentReference || ''),
+    items: normalizedItems
+  });
+}
+
+async function lockAndApplyCanonicalProductsTx(client, items, isFinal) {
+  const uniqueIds = Array.from(
+    new Set(items.map((it) => it.productId).filter(Boolean))
+  ).sort();
+
+  const lockedProducts = new Map();
+  if (uniqueIds.length > 0) {
+    const prodRes = await client.query(
+      `SELECT * FROM products WHERE id = ANY($1::uuid[]) ORDER BY id ASC FOR UPDATE`,
+      [uniqueIds]
+    );
+    for (const row of prodRes.rows) {
+      lockedProducts.set(String(row.id).toLowerCase(), row);
+    }
+    for (const pid of uniqueIds) {
+      const prod = lockedProducts.get(pid);
+      if (!prod) {
+        throw makeAppError(400, 'Invoice contains an unknown productId that does not exist in the fixed catalogue.');
+      }
+      if (!prod.active) {
+        throw makeAppError(400, `Product "${prod.name}" is inactive and cannot be used.`);
+      }
+      if (String(prod.unit || '').trim().toUpperCase() !== 'KGS') {
+        throw makeAppError(400, `Product "${prod.name}" has an unsupported unit (expected KGS).`);
+      }
+    }
+  }
+
+  const canonicalItems = items.map((it, idx) => {
+    if (!it.productId) {
+      if (isFinal) {
+        throw makeAppError(400, `Item #${idx + 1} must be linked to a valid catalogue product UUID.`);
+      }
+      return it;
+    }
+    const prod = lockedProducts.get(it.productId);
+    const canonicalHsn = String(prod.hsn || '').trim();
+    if (isFinal && !canonicalHsn) {
+      throw makeAppError(400, `Canonical HSN code is missing for product "${prod.name}".`);
+    }
+    return {
+      ...it,
+      productId: prod.id,
+      name: prod.name,
+      description: it.description !== '' ? it.description : (prod.description || ''),
+      hsn: canonicalHsn || it.hsn,
+      unit: 'KGS'
+    };
+  });
+
+  return { lockedProducts, sortedProductIds: uniqueIds, canonicalItems };
+}
+
+async function applyInvoiceStockDeductionTx(client, { invoiceRow, canonicalItems, lockedProducts, sortedProductIds, actor }) {
+  const aggregated = new Map();
+  for (const it of canonicalItems) {
+    const pid = String(it.productId).toLowerCase();
+    const prev = aggregated.get(pid) || new Decimal(0);
+    aggregated.set(pid, prev.plus(new Decimal(it.quantity)).toDecimalPlaces(3));
+  }
+
+  const stockWarnings = [];
+  for (const pid of sortedProductIds) {
+    const reqDec = aggregated.get(pid);
+    if (!reqDec || reqDec.lte(0)) continue;
+    const prod = lockedProducts.get(pid);
+    const prevDec = new Decimal(prod.stock_qty ?? 0).toDecimalPlaces(3);
+    const nextDec = prevDec.minus(reqDec).toDecimalPlaces(3);
+    if (nextDec.abs().gt(NUMERIC_16_3_MAX)) {
+      throw makeAppError(400, `Resulting stock balance for "${prod.name}" exceeds supported NUMERIC(16,3) limit.`);
+    }
+
+    const warning = buildStockWarning(prod, prevDec, reqDec);
+    if (warning) stockWarnings.push(warning);
+
+    await client.query(
+      `UPDATE products SET stock_qty = $1 WHERE id = $2`,
+      [nextDec.toFixed(3), prod.id]
+    );
+
+    const deductKey = `inv-deduct:${invoiceRow.id}:${prod.id}`;
+    await client.query(
+      `INSERT INTO stock_movements (
+        product_id, invoice_id, invoice_number, return_operation_id,
+        movement_type, quantity_delta, previous_balance, new_balance,
+        unit, actor, reason, idempotency_key
+      ) VALUES (
+        $1, $2, $3, NULL,
+        'INVOICE_DEDUCTION', $4, $5, $6,
+        'KGS', $7, $8, $9
+      )`,
+      [
+        prod.id,
+        invoiceRow.id,
+        invoiceRow.invoice_number,
+        reqDec.neg().toFixed(3),
+        prevDec.toFixed(3),
+        nextDec.toFixed(3),
+        actor || 'admin',
+        `Automatic deduction on invoice #${invoiceRow.invoice_number} finalization`,
+        deductKey
+      ]
+    );
+  }
+
+  return stockWarnings;
 }
 
 const PG_INT_MAX = 2147483647;
@@ -391,12 +733,7 @@ async function fetchItemsByInvoiceIds(invoiceIds, client = null) {
 async function insertInvoiceItemsTx(client, invoiceId, calcItems) {
   for (let i = 0; i < calcItems.length; i++) {
     const it = calcItems[i];
-    // Optional nullable link to live product row for reporting; snapshot columns stay immutable
-    const prodRes = await client.query(
-      `SELECT id FROM products WHERE lower(trim(name)) = lower(trim($1)) LIMIT 1`,
-      [it.name]
-    );
-    const productId = prodRes.rows[0]?.id || null;
+    const productId = it.productId || null;
 
     await client.query(
       `INSERT INTO invoice_items (
@@ -645,112 +982,415 @@ export async function deleteCustomer(id, actor) {
 }
 
 // ----------------------------------------------------------------------------
-// 3. PRODUCTS & PRICING
+// 3. PRODUCTS & PRICING (Fixed 5-Product Catalogue)
 // ----------------------------------------------------------------------------
 export async function listProducts() {
-  const rows = await query(`SELECT * FROM products ORDER BY created_at DESC, name ASC`);
+  const rows = await query(`SELECT * FROM products ORDER BY created_at ASC, name ASC`);
   return rows.map(mapProductRow);
 }
 
-export async function createProduct(body, actor) {
-  const name = String(body?.name || '').trim();
-  if (!name) throw makeAppError(400, 'Product name is required.');
-  const rateVal =
-    body?.rate === '' || body?.rate === undefined || body?.rate === null
-      ? null
-      : new Decimal(Math.max(0, Number(body.rate) || 0)).toFixed(2);
-  const taxRateVal = new Decimal(Math.min(100, Math.max(0, Number(body?.taxRate) || 0))).toFixed(2);
-
-  return withTransaction(async (client) => {
-    const insRes = await client.query(
-      `INSERT INTO products (name, description, hsn, unit, rate, tax_rate, active)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)
-       RETURNING *`,
-      [
-        name,
-        String(body?.description || '').trim(),
-        String(body?.hsn || '').trim(),
-        String(body?.unit || 'KGS').trim().toUpperCase(),
-        rateVal,
-        taxRateVal,
-        body?.active !== false
-      ]
-    );
-    const entry = mapProductRow(insRes.rows[0]);
-    await insertAuditTx(client, {
-      actor,
-      action: 'PRODUCT_CREATED',
-      entityType: 'product',
-      entityId: entry.id,
-      details: `Added product ${entry.name}`
-    });
-    return entry;
-  });
+export async function createProduct() {
+  throw makeAppError(
+    403,
+    'The product catalogue is fixed to the five approved products. New products cannot be added.'
+  );
 }
 
 export async function updateProduct(id, body, actor) {
   if (!isValidUuid(id)) return null;
+
+  // Reject direct stock / threshold writes through the product API
+  if (body?.stockQty !== undefined || body?.stock_qty !== undefined || body?.lowStockThreshold !== undefined || body?.low_stock_threshold !== undefined) {
+    throw makeAppError(
+      400,
+      'Stock quantities and low-stock thresholds cannot be modified through the product endpoint. Use the Stock Management APIs.'
+    );
+  }
+
   return withTransaction(async (client) => {
     const curRes = await client.query(`SELECT * FROM products WHERE id = $1 FOR UPDATE`, [id]);
     if (curRes.rows.length === 0) return null;
     const cur = curRes.rows[0];
-    const name = body.name !== undefined ? String(body.name).trim() : cur.name;
-    if (!name) throw makeAppError(400, 'Product name cannot be empty.');
 
-    const rateVal =
-      body.rate === undefined
-        ? cur.rate
-        : body.rate === '' || body.rate === null
-          ? null
-          : new Decimal(Math.max(0, Number(body.rate) || 0)).toFixed(2);
-    const taxRateVal =
-      body.taxRate === undefined
-        ? cur.tax_rate
-        : new Decimal(Math.min(100, Math.max(0, Number(body.taxRate) || 0))).toFixed(2);
+    // Block identity, HSN, unit, description, and deactivation changes
+    const identityChanged =
+      (body?.name !== undefined && String(body.name).trim() !== cur.name) ||
+      (body?.catalogKey !== undefined && String(body.catalogKey || '').trim() !== String(cur.catalog_key || '')) ||
+      (body?.hsn !== undefined && String(body.hsn).trim() !== cur.hsn) ||
+      (body?.unit !== undefined && String(body.unit).trim().toUpperCase() !== cur.unit) ||
+      (body?.description !== undefined && String(body.description).trim() !== cur.description) ||
+      (body?.active !== undefined && Boolean(body.active) !== Boolean(cur.active));
+
+    if (identityChanged) {
+      throw makeAppError(
+        403,
+        'The five product identities, HSN codes, units, and active status are fixed. Only selling rate and GST rate can be updated.'
+      );
+    }
+
+    let rateVal = cur.rate;
+    if (body?.rate !== undefined) {
+      if (body.rate === '' || body.rate === null) {
+        rateVal = null;
+      } else {
+        const r = Number(body.rate);
+        if (!Number.isFinite(r) || r < 0) {
+          throw makeAppError(400, 'Selling rate must be a valid non-negative number.');
+        }
+        rateVal = new Decimal(r).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toFixed(2);
+      }
+    }
+
+    let taxRateVal = cur.tax_rate;
+    if (body?.taxRate !== undefined) {
+      const t = Number(body.taxRate);
+      if (!Number.isFinite(t) || t < 0 || t > 100) {
+        throw makeAppError(400, 'Tax rate must be a valid number between 0 and 100.');
+      }
+      taxRateVal = new Decimal(t).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toFixed(2);
+    }
 
     const updRes = await client.query(
-      `UPDATE products
-       SET name = $1, description = $2, hsn = $3, unit = $4, rate = $5, tax_rate = $6, active = $7
-       WHERE id = $8
-       RETURNING *`,
-      [
-        name,
-        body.description !== undefined ? String(body.description).trim() : cur.description,
-        body.hsn !== undefined ? String(body.hsn).trim() : cur.hsn,
-        body.unit !== undefined ? String(body.unit).trim().toUpperCase() : cur.unit,
-        rateVal,
-        taxRateVal,
-        body.active !== undefined ? Boolean(body.active) : cur.active,
-        id
-      ]
+      `UPDATE products SET rate = $1, tax_rate = $2 WHERE id = $3 RETURNING *`,
+      [rateVal, taxRateVal, id]
     );
     const entry = mapProductRow(updRes.rows[0]);
     await insertAuditTx(client, {
       actor,
-      action: 'PRODUCT_UPDATED',
+      action: 'PRODUCT_PRICING_UPDATED',
       entityType: 'product',
       entityId: id,
-      details: `Updated product ${entry.name}`
+      details: `Updated pricing for ${entry.name} (rate=${rateVal ?? 'blank'}, tax=${taxRateVal}%)`
     });
     return entry;
   });
 }
 
-export async function deleteProduct(id, actor) {
-  if (!isValidUuid(id)) return null;
-  return withTransaction(async (client) => {
-    const delRes = await client.query(`DELETE FROM products WHERE id = $1 RETURNING *`, [id]);
-    if (delRes.rows.length === 0) return null;
-    const entry = delRes.rows[0];
+export async function deleteProduct() {
+  throw makeAppError(
+    403,
+    'Default products are permanent and cannot be deleted.'
+  );
+}
+
+// ----------------------------------------------------------------------------
+// 3b. STOCK MANAGEMENT (Immutable Ledger, Signed Balances & Idempotency)
+// ----------------------------------------------------------------------------
+export async function listStock() {
+  const rows = await query(`SELECT * FROM products ORDER BY created_at ASC, name ASC`);
+  return rows.map(mapStockItemRow);
+}
+
+async function checkIdempotencyTx(client, idempotencyKey, operationType, requestHash) {
+  const res = await client.query(
+    `SELECT operation_type, request_hash, result_summary
+     FROM stock_idempotency
+     WHERE idempotency_key = $1
+     LIMIT 1`,
+    [idempotencyKey]
+  );
+  if (res.rows.length === 0) return null;
+  const row = res.rows[0];
+  if (row.operation_type !== operationType || row.request_hash !== requestHash) {
+    throw makeAppError(
+      409,
+      'Idempotency key was already used with a different request payload or operation.'
+    );
+  }
+  return row.result_summary;
+}
+
+export async function addStock(body, actor) {
+  const productId = String(body?.productId || '').trim();
+  if (!isValidUuid(productId)) {
+    throw makeAppError(400, 'A valid productId UUID is required.');
+  }
+  const qtyDec = parseStrictKgDecimal(body?.quantity, 'Quantity', { allowZero: false });
+  const reason = String(body?.reason || '').trim();
+  if (reason.length > 500) {
+    throw makeAppError(400, 'Reason cannot exceed 500 characters.');
+  }
+  const idempotencyKey = parseIdempotencyKey(body?.idempotencyKey);
+  const operationType = 'STOCK_IN';
+  const requestHash = hashCanonicalRequest({
+    operationType,
+    productId: productId.toLowerCase(),
+    quantity: qtyDec.toFixed(3),
+    reason
+  });
+
+  return withStockRetryTx(async (client) => {
+    // Lock product row FIRST so concurrent identical/distinct requests serialize cleanly
+    const prodRes = await client.query(`SELECT * FROM products WHERE id = $1 FOR UPDATE`, [productId]);
+    if (prodRes.rows.length === 0) {
+      throw makeAppError(404, 'Product not found.');
+    }
+
+    const replay = await checkIdempotencyTx(client, idempotencyKey, operationType, requestHash);
+    if (replay) return { ...replay, replayed: true };
+
+    const prod = prodRes.rows[0];
+    const prevDec = new Decimal(prod.stock_qty ?? 0).toDecimalPlaces(3);
+    const nextDec = prevDec.plus(qtyDec).toDecimalPlaces(3);
+    if (nextDec.abs().gt(NUMERIC_16_3_MAX)) {
+      throw makeAppError(400, 'Resulting stock balance exceeds supported NUMERIC(16,3) limit.');
+    }
+
+    const updRes = await client.query(
+      `UPDATE products SET stock_qty = $1 WHERE id = $2 RETURNING *`,
+      [nextDec.toFixed(3), productId]
+    );
+    const movRes = await client.query(
+      `INSERT INTO stock_movements (
+        product_id, invoice_id, invoice_number, return_operation_id,
+        movement_type, quantity_delta, previous_balance, new_balance,
+        unit, actor, reason, idempotency_key
+      ) VALUES (
+        $1, NULL, '', NULL,
+        'STOCK_IN', $2, $3, $4,
+        'KGS', $5, $6, $7
+      ) RETURNING *`,
+      [
+        productId,
+        qtyDec.toFixed(3),
+        prevDec.toFixed(3),
+        nextDec.toFixed(3),
+        actor || 'admin',
+        reason,
+        idempotencyKey
+      ]
+    );
+
+    const summary = {
+      stock: mapStockItemRow(updRes.rows[0]),
+      movement: mapStockMovementRow({ ...movRes.rows[0], product_name: prod.name, catalog_key: prod.catalog_key })
+    };
+
+    await client.query(
+      `INSERT INTO stock_idempotency (idempotency_key, operation_type, request_hash, result_summary, actor)
+       VALUES ($1, $2, $3, $4::jsonb, $5)`,
+      [idempotencyKey, operationType, requestHash, JSON.stringify(summary), actor || 'admin']
+    );
+
     await insertAuditTx(client, {
       actor,
-      action: 'PRODUCT_DELETED',
+      action: 'STOCK_ADDED',
       entityType: 'product',
-      entityId: id,
-      details: `Deleted product ${entry.name}`
+      entityId: productId,
+      details: `Added ${qtyDec.toFixed(3)} KGS to ${prod.name} (${prevDec.toFixed(3)} -> ${nextDec.toFixed(3)} KGS)`
     });
-    return mapProductRow(entry);
+
+    return { ...summary, replayed: false };
   });
+}
+
+export async function adjustStock(body, actor) {
+  const productId = String(body?.productId || '').trim();
+  if (!isValidUuid(productId)) {
+    throw makeAppError(400, 'A valid productId UUID is required.');
+  }
+  const direction = String(body?.direction || '').trim().toLowerCase();
+  if (direction !== 'in' && direction !== 'out') {
+    throw makeAppError(400, 'Adjustment direction must be "in" or "out".');
+  }
+  const qtyDec = parseStrictKgDecimal(body?.quantity, 'Quantity', { allowZero: false });
+  const reason = String(body?.reason || '').trim();
+  if (!reason) {
+    throw makeAppError(400, 'A reason is mandatory for stock adjustments.');
+  }
+  if (reason.length > 500) {
+    throw makeAppError(400, 'Reason cannot exceed 500 characters.');
+  }
+  const idempotencyKey = parseIdempotencyKey(body?.idempotencyKey);
+  const operationType = direction === 'in' ? 'ADJUSTMENT_IN' : 'ADJUSTMENT_OUT';
+  const deltaDec = direction === 'in' ? qtyDec : qtyDec.neg();
+  const requestHash = hashCanonicalRequest({
+    operationType,
+    productId: productId.toLowerCase(),
+    direction,
+    quantity: qtyDec.toFixed(3),
+    reason
+  });
+
+  return withStockRetryTx(async (client) => {
+    const prodRes = await client.query(`SELECT * FROM products WHERE id = $1 FOR UPDATE`, [productId]);
+    if (prodRes.rows.length === 0) {
+      throw makeAppError(404, 'Product not found.');
+    }
+
+    const replay = await checkIdempotencyTx(client, idempotencyKey, operationType, requestHash);
+    if (replay) return { ...replay, replayed: true };
+
+    const prod = prodRes.rows[0];
+    const prevDec = new Decimal(prod.stock_qty ?? 0).toDecimalPlaces(3);
+    const nextDec = prevDec.plus(deltaDec).toDecimalPlaces(3);
+    if (nextDec.abs().gt(NUMERIC_16_3_MAX)) {
+      throw makeAppError(400, 'Resulting stock balance exceeds supported NUMERIC(16,3) limit.');
+    }
+
+    const updRes = await client.query(
+      `UPDATE products SET stock_qty = $1 WHERE id = $2 RETURNING *`,
+      [nextDec.toFixed(3), productId]
+    );
+    const movRes = await client.query(
+      `INSERT INTO stock_movements (
+        product_id, invoice_id, invoice_number, return_operation_id,
+        movement_type, quantity_delta, previous_balance, new_balance,
+        unit, actor, reason, idempotency_key
+      ) VALUES (
+        $1, NULL, '', NULL,
+        $2, $3, $4, $5,
+        'KGS', $6, $7, $8
+      ) RETURNING *`,
+      [
+        productId,
+        operationType,
+        deltaDec.toFixed(3),
+        prevDec.toFixed(3),
+        nextDec.toFixed(3),
+        actor || 'admin',
+        reason,
+        idempotencyKey
+      ]
+    );
+
+    const summary = {
+      stock: mapStockItemRow(updRes.rows[0]),
+      movement: mapStockMovementRow({ ...movRes.rows[0], product_name: prod.name, catalog_key: prod.catalog_key })
+    };
+
+    await client.query(
+      `INSERT INTO stock_idempotency (idempotency_key, operation_type, request_hash, result_summary, actor)
+       VALUES ($1, $2, $3, $4::jsonb, $5)`,
+      [idempotencyKey, operationType, requestHash, JSON.stringify(summary), actor || 'admin']
+    );
+
+    await insertAuditTx(client, {
+      actor,
+      action: operationType === 'ADJUSTMENT_IN' ? 'STOCK_ADJUSTED_IN' : 'STOCK_ADJUSTED_OUT',
+      entityType: 'product',
+      entityId: productId,
+      details: `Adjusted ${prod.name} by ${deltaDec.toFixed(3)} KGS (${prevDec.toFixed(3)} -> ${nextDec.toFixed(3)} KGS). Reason: ${reason}`
+    });
+
+    return { ...summary, replayed: false };
+  });
+}
+
+export async function updateLowStockThreshold(productId, body, actor) {
+  if (!isValidUuid(productId)) {
+    throw makeAppError(400, 'A valid productId UUID is required.');
+  }
+  const thrDec = parseStrictKgDecimal(body?.lowStockThreshold, 'Low-stock threshold', { allowZero: true });
+
+  return withTransaction(async (client) => {
+    const curRes = await client.query(`SELECT * FROM products WHERE id = $1 FOR UPDATE`, [productId]);
+    if (curRes.rows.length === 0) {
+      throw makeAppError(404, 'Product not found.');
+    }
+    const updRes = await client.query(
+      `UPDATE products SET low_stock_threshold = $1 WHERE id = $2 RETURNING *`,
+      [thrDec.toFixed(3), productId]
+    );
+    await insertAuditTx(client, {
+      actor,
+      action: 'STOCK_THRESHOLD_UPDATED',
+      entityType: 'product',
+      entityId: productId,
+      details: `Low-stock threshold for ${curRes.rows[0].name} set to ${thrDec.toFixed(3)} KGS`
+    });
+    return mapStockItemRow(updRes.rows[0]);
+  });
+}
+
+export async function listStockMovements({
+  productId = '',
+  type = '',
+  invoiceRef = '',
+  from = '',
+  to = '',
+  limit = 50,
+  offset = 0
+} = {}) {
+  const conditions = [];
+  const params = [];
+  let pIdx = 1;
+
+  const trimmedProd = String(productId || '').trim();
+  if (trimmedProd) {
+    if (!isValidUuid(trimmedProd)) {
+      throw makeAppError(400, 'Invalid productId filter.');
+    }
+    params.push(trimmedProd);
+    conditions.push(`m.product_id = $${pIdx++}`);
+  }
+
+  const trimmedType = String(type || '').trim().toUpperCase();
+  if (trimmedType) {
+    if (!VALID_MOVEMENT_TYPES.has(trimmedType)) {
+      throw makeAppError(400, 'Invalid movement type filter.');
+    }
+    params.push(trimmedType);
+    conditions.push(`m.movement_type = $${pIdx++}`);
+  }
+
+  const trimmedInvRef = String(invoiceRef || '').trim();
+  if (trimmedInvRef) {
+    if (isValidUuid(trimmedInvRef)) {
+      params.push(trimmedInvRef);
+      conditions.push(`m.invoice_id = $${pIdx++}::uuid`);
+    } else {
+      params.push(trimmedInvRef.toLowerCase());
+      conditions.push(`lower(trim(m.invoice_number)) = $${pIdx++}`);
+    }
+  }
+
+  const trimmedFrom = String(from || '').trim();
+  if (trimmedFrom) {
+    if (!DATE_ONLY_RE.test(trimmedFrom)) {
+      throw makeAppError(400, 'Invalid "from" date filter (expected YYYY-MM-DD).');
+    }
+    params.push(trimmedFrom);
+    conditions.push(`m.created_at >= $${pIdx++}::date`);
+  }
+
+  const trimmedTo = String(to || '').trim();
+  if (trimmedTo) {
+    if (!DATE_ONLY_RE.test(trimmedTo)) {
+      throw makeAppError(400, 'Invalid "to" date filter (expected YYYY-MM-DD).');
+    }
+    params.push(trimmedTo);
+    conditions.push(`m.created_at < ($${pIdx++}::date + interval '1 day')`);
+  }
+
+  const rawLimit = Number(limit);
+  const safeLimit = Number.isFinite(rawLimit) ? Math.min(200, Math.max(1, Math.floor(rawLimit))) : 50;
+  const rawOffset = Number(offset);
+  const safeOffset = Number.isFinite(rawOffset) ? Math.max(0, Math.floor(rawOffset)) : 0;
+
+  const whereSql = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+  const countRows = await query(
+    `SELECT count(*)::int AS total FROM stock_movements m ${whereSql}`,
+    params
+  );
+  const total = countRows[0]?.total || 0;
+
+  const rows = await query(
+    `SELECT m.*, p.name AS product_name, p.catalog_key
+     FROM stock_movements m
+     JOIN products p ON p.id = m.product_id
+     ${whereSql}
+     ORDER BY m.created_at DESC, m.id DESC
+     LIMIT $${pIdx++} OFFSET $${pIdx++}`,
+    [...params, safeLimit, safeOffset]
+  );
+
+  return {
+    movements: rows.map(mapStockMovementRow),
+    total,
+    limit: safeLimit,
+    offset: safeOffset
+  };
 }
 
 // ----------------------------------------------------------------------------
@@ -824,8 +1464,13 @@ export async function getInvoiceDetail(id) {
 }
 
 export async function createInvoice(rawBody, actor) {
-  return withTransaction(async (client) => {
-    // 1. Lock company_settings row to serialize numbering allocation & prevent concurrent conflicts
+  const isFinalReq = rawBody?.status === 'final';
+  const hasIdemKey = rawBody?.idempotencyKey !== undefined;
+  const idempotencyKey =
+    isFinalReq && hasIdemKey ? parseIdempotencyKey(rawBody.idempotencyKey) : null;
+
+  return withStockRetryTx(async (client) => {
+    // 1. Lock company_settings row to serialize numbering allocation & direct-finalize idempotency
     const sRes = await client.query(
       `SELECT * FROM company_settings WHERE singleton_key = 'default' FOR UPDATE`
     );
@@ -834,22 +1479,48 @@ export async function createInvoice(rawBody, actor) {
     }
     const settings = mapSettingsRow(sRes.rows[0]);
 
-    // 2. Build & validate payload using server-side Decimal.js rules
+    // 2. Build & validate payload (strict UUIDs, units, and 3-decimal quantities)
     const sanitized = buildSanitizedInvoice(rawBody, settings);
+    const isFinalizing = sanitized.status === 'final';
+
+    let requestHash = null;
+    if (isFinalizing && idempotencyKey) {
+      requestHash = buildInvoiceFinalizeHash({
+        mode: 'create',
+        invoiceId: null,
+        sanitized,
+        rawBody
+      });
+      const replay = await checkIdempotencyTx(client, idempotencyKey, 'INVOICE_FINALIZE', requestHash);
+      if (replay) {
+        return { ...replay, replayed: true };
+      }
+    }
+
+    if (!sanitized.billTo.name) {
+      throw makeAppError(400, 'Customer name (Bill To) is required.');
+    }
+    if (sanitized.items.length === 0) {
+      throw makeAppError(400, 'Add at least one product row.');
+    }
+
+    // 3. Lock affected product rows in sorted UUID order and apply canonical identity/HSN/unit
+    const { lockedProducts, sortedProductIds, canonicalItems } =
+      await lockAndApplyCanonicalProductsTx(client, sanitized.items, isFinalizing);
+    sanitized.items = canonicalItems;
+
+    const calc = finalizeInvoicePayload(sanitized, settings);
+    if (calc.items.length === 0) {
+      throw makeAppError(400, 'Add at least one product row.');
+    }
 
     // Safe automatic number allocation if blank/AUTO
     let invoiceNumber = sanitized.invoiceNumber;
     if (!invoiceNumber || invoiceNumber.toUpperCase() === 'AUTO') {
       invoiceNumber = allocateAutoInvoiceNumber(settings);
     }
-    if (!sanitized.billTo.name) {
-      throw makeAppError(400, 'Customer name (Bill To) is required.');
-    }
-    if (sanitized.calc.items.length === 0) {
-      throw makeAppError(400, 'Add at least one product row.');
-    }
 
-    // 3. Enforce uniqueness across ALL statuses (including cancelled)
+    // 4. Enforce uniqueness across ALL statuses (including cancelled)
     const dupRes = await client.query(
       `SELECT id, status FROM invoices WHERE invoice_number_normalized = lower(trim($1)) LIMIT 1`,
       [invoiceNumber]
@@ -861,7 +1532,7 @@ export async function createInvoice(rawBody, actor) {
       );
     }
 
-    // 4. Find or auto-create customer row (nullable reference; invoice keeps its own snapshot)
+    // 5. Find or auto-create customer row (nullable reference; invoice keeps its own snapshot)
     const custRes = await client.query(
       `SELECT id FROM customers WHERE lower(trim(name)) = lower(trim($1)) LIMIT 1`,
       [sanitized.billTo.name]
@@ -883,10 +1554,10 @@ export async function createInvoice(rawBody, actor) {
       customerId = newCust.rows[0].id;
     }
 
-    const { calc } = sanitized;
-    const settingsSnapshot = sanitized.status === 'final' ? settings : null;
+    const settingsSnapshot = isFinalizing ? settings : null;
+    const nowIso = isFinalizing ? new Date().toISOString() : null;
 
-    // 5. Insert invoice record
+    // 6. Insert invoice record (stock_deducted_at set strictly on finalization)
     let invRow;
     try {
       const insRes = await client.query(
@@ -897,7 +1568,7 @@ export async function createInvoice(rawBody, actor) {
           total_quantity, total_quantity_display, total_taxable, total_tax, grand_total,
           received_amount, balance_due, status, payment_status,
           is_inter_state, requires_statutory_review,
-          settings_snapshot, finalized_at
+          settings_snapshot, finalized_at, stock_deducted_at
         ) VALUES (
           $1, $2, $3::date, $4::date, $5,
           $6, $7, $8, $9, $10,
@@ -905,7 +1576,7 @@ export async function createInvoice(rawBody, actor) {
           $14, $15, $16, $17, $18,
           $19, $20, $21, $22,
           $23, $24,
-          $25::jsonb, $26
+          $25::jsonb, $26, $27
         )
         RETURNING *`,
         [
@@ -934,7 +1605,8 @@ export async function createInvoice(rawBody, actor) {
           calc.isInterState,
           calc.requiresStatutoryReview,
           settingsSnapshot ? JSON.stringify(settingsSnapshot) : null,
-          sanitized.status === 'final' ? new Date().toISOString() : null
+          nowIso,
+          nowIso
         ]
       );
       invRow = insRes.rows[0];
@@ -945,13 +1617,25 @@ export async function createInvoice(rawBody, actor) {
       throw err;
     }
 
-    // 6. Insert ordered line items with historical snapshots
+    // 7. Insert ordered line items with strict product_id UUIDs and historical snapshots
     await insertInvoiceItemsTx(client, invRow.id, calc.items);
 
-    // 7. Safely advance next_invoice_number inside the same locked transaction
+    // 8. Deduct stock atomically ONLY on finalization (warning only, never blocks shortage)
+    let stockWarnings = [];
+    if (isFinalizing) {
+      stockWarnings = await applyInvoiceStockDeductionTx(client, {
+        invoiceRow: invRow,
+        canonicalItems: sanitized.items,
+        lockedProducts,
+        sortedProductIds,
+        actor
+      });
+    }
+
+    // 9. Safely advance next_invoice_number inside the same locked transaction
     await advanceNextInvoiceNumberTx(client, invoiceNumber, settings);
 
-    // 8. Record initial payment row if receivedAmount > 0 (never duplicated)
+    // 10. Record initial payment row if receivedAmount > 0 (never duplicated)
     if (sanitized.receivedAmount > 0) {
       const amtStr = new Decimal(sanitized.receivedAmount).toFixed(2);
       await client.query(
@@ -972,17 +1656,30 @@ export async function createInvoice(rawBody, actor) {
       );
     }
 
-    // 9. Audit trail
+    // 11. Audit trail
+    const warnSuffix = stockWarnings.length > 0 ? ` [${stockWarnings.length} stock shortage warning(s)]` : '';
     await insertAuditTx(client, {
       actor,
       action: invRow.status === 'final' ? 'INVOICE_FINALIZED' : 'INVOICE_DRAFT_CREATED',
       entityType: 'invoice',
       entityId: invRow.id,
-      details: `Invoice #${invRow.invoice_number} for ${sanitized.billTo.name} (₹ ${calc.grandTotal})`
+      details: `Invoice #${invRow.invoice_number} for ${sanitized.billTo.name} (₹ ${calc.grandTotal})${warnSuffix}`
     });
 
     const itemsMap = await fetchItemsByInvoiceIds([invRow.id], client);
-    return mapInvoiceRow(invRow, itemsMap.get(invRow.id) || []);
+    const invoice = mapInvoiceRow(invRow, itemsMap.get(invRow.id) || []);
+    const result = { invoice, stockWarnings };
+
+    // 12. Persist idempotency record inside the same transaction
+    if (isFinalizing && idempotencyKey) {
+      await client.query(
+        `INSERT INTO stock_idempotency (idempotency_key, operation_type, request_hash, result_summary, actor)
+         VALUES ($1, 'INVOICE_FINALIZE', $2, $3::jsonb, $4)`,
+        [idempotencyKey, requestHash, JSON.stringify(result), actor || 'admin']
+      );
+    }
+
+    return { ...result, replayed: false };
   });
 }
 
@@ -990,9 +1687,13 @@ export async function updateInvoice(id, rawBody, actor) {
   if (!isValidUuid(id)) {
     throw makeAppError(404, 'Invoice not found.');
   }
+  const isFinalReq = rawBody?.status === 'final';
+  const hasIdemKey = rawBody?.idempotencyKey !== undefined;
+  const idempotencyKey =
+    isFinalReq && hasIdemKey ? parseIdempotencyKey(rawBody.idempotencyKey) : null;
 
-  return withTransaction(async (client) => {
-    // Lock company_settings first (consistent lock order prevents deadlocks!)
+  return withStockRetryTx(async (client) => {
+    // 1. Lock company_settings first (consistent lock order prevents deadlocks)
     const sRes = await client.query(
       `SELECT * FROM company_settings WHERE singleton_key = 'default' FOR UPDATE`
     );
@@ -1001,12 +1702,31 @@ export async function updateInvoice(id, rawBody, actor) {
     }
     const settings = mapSettingsRow(sRes.rows[0]);
 
-    // Lock invoice row to prevent concurrent edits / double finalization
+    // 2. Lock invoice row to prevent concurrent edits / double finalization
     const curRes = await client.query(`SELECT * FROM invoices WHERE id = $1 FOR UPDATE`, [id]);
     if (curRes.rows.length === 0) {
       throw makeAppError(404, 'Invoice not found.');
     }
     const existing = curRes.rows[0];
+
+    // 3. Validate payload and check finalization idempotency BEFORE "already finalized" 409
+    const sanitized = buildSanitizedInvoice(rawBody, settings);
+    const isFinalizing = sanitized.status === 'final';
+
+    let requestHash = null;
+    if (isFinalizing && idempotencyKey) {
+      requestHash = buildInvoiceFinalizeHash({
+        mode: 'update',
+        invoiceId: id,
+        sanitized,
+        rawBody
+      });
+      const replay = await checkIdempotencyTx(client, idempotencyKey, 'INVOICE_FINALIZE', requestHash);
+      if (replay) {
+        return { ...replay, replayed: true };
+      }
+    }
+
     if (existing.status === 'final') {
       throw makeAppError(
         409,
@@ -1016,17 +1736,30 @@ export async function updateInvoice(id, rawBody, actor) {
     if (existing.status === 'cancelled') {
       throw makeAppError(409, 'Cancelled invoices cannot be edited.');
     }
-
-    const sanitized = buildSanitizedInvoice(rawBody, settings);
-    let invoiceNumber = sanitized.invoiceNumber || existing.invoice_number;
-    if (invoiceNumber.toUpperCase() === 'AUTO') {
-      invoiceNumber = allocateAutoInvoiceNumber(settings);
+    if (isFinalizing && existing.stock_deducted_at) {
+      throw makeAppError(409, 'Stock has already been deducted for this invoice.');
     }
+
     if (!sanitized.billTo.name) {
       throw makeAppError(400, 'Customer name (Bill To) is required.');
     }
-    if (sanitized.calc.items.length === 0) {
+    if (sanitized.items.length === 0) {
       throw makeAppError(400, 'Add at least one product row.');
+    }
+
+    // 4. Lock affected product rows in sorted UUID order and apply canonical identity/HSN/unit
+    const { lockedProducts, sortedProductIds, canonicalItems } =
+      await lockAndApplyCanonicalProductsTx(client, sanitized.items, isFinalizing);
+    sanitized.items = canonicalItems;
+
+    const calc = finalizeInvoicePayload(sanitized, settings);
+    if (calc.items.length === 0) {
+      throw makeAppError(400, 'Add at least one product row.');
+    }
+
+    let invoiceNumber = sanitized.invoiceNumber || existing.invoice_number;
+    if (invoiceNumber.toUpperCase() === 'AUTO') {
+      invoiceNumber = allocateAutoInvoiceNumber(settings);
     }
 
     // Check duplicate against ALL other invoices (including cancelled)
@@ -1043,9 +1776,9 @@ export async function updateInvoice(id, rawBody, actor) {
       );
     }
 
-    const { calc } = sanitized;
-    const isFinalizing = sanitized.status === 'final';
     const settingsSnapshot = isFinalizing ? settings : existing.settings_snapshot;
+    const finalizedAtVal = isFinalizing ? new Date().toISOString() : existing.finalized_at;
+    const stockDeductedAtVal = isFinalizing ? finalizedAtVal : existing.stock_deducted_at;
 
     let updRow;
     try {
@@ -1075,8 +1808,9 @@ export async function updateInvoice(id, rawBody, actor) {
           is_inter_state = $22,
           requires_statutory_review = $23,
           settings_snapshot = $24::jsonb,
-          finalized_at = $25
-         WHERE id = $26
+          finalized_at = $25,
+          stock_deducted_at = $26
+         WHERE id = $27
          RETURNING *`,
         [
           invoiceNumber,
@@ -1103,7 +1837,8 @@ export async function updateInvoice(id, rawBody, actor) {
           calc.isInterState,
           calc.requiresStatutoryReview,
           settingsSnapshot ? JSON.stringify(settingsSnapshot) : null,
-          isFinalizing ? new Date().toISOString() : existing.finalized_at,
+          finalizedAtVal,
+          stockDeductedAtVal,
           id
         ]
       );
@@ -1115,11 +1850,20 @@ export async function updateInvoice(id, rawBody, actor) {
       throw err;
     }
 
-    // Replace draft line items cleanly with fresh ordered snapshots
+    // Replace draft line items cleanly with fresh ordered snapshots preserving product_id UUIDs
     await client.query(`DELETE FROM invoice_items WHERE invoice_id = $1`, [id]);
     await insertInvoiceItemsTx(client, id, calc.items);
 
+    let stockWarnings = [];
     if (isFinalizing) {
+      stockWarnings = await applyInvoiceStockDeductionTx(client, {
+        invoiceRow: updRow,
+        canonicalItems: sanitized.items,
+        lockedProducts,
+        sortedProductIds,
+        actor
+      });
+
       await advanceNextInvoiceNumberTx(client, invoiceNumber, settings);
 
       // Ensure initial payment is never duplicated when finalizing a draft
@@ -1150,16 +1894,28 @@ export async function updateInvoice(id, rawBody, actor) {
       }
     }
 
+    const warnSuffix = stockWarnings.length > 0 ? ` [${stockWarnings.length} stock shortage warning(s)]` : '';
     await insertAuditTx(client, {
       actor,
       action: isFinalizing ? 'INVOICE_FINALIZED' : 'INVOICE_DRAFT_UPDATED',
       entityType: 'invoice',
       entityId: id,
-      details: `Invoice #${updRow.invoice_number} updated (₹ ${calc.grandTotal})`
+      details: `Invoice #${updRow.invoice_number} updated (₹ ${calc.grandTotal})${warnSuffix}`
     });
 
     const itemsMap = await fetchItemsByInvoiceIds([id], client);
-    return mapInvoiceRow(updRow, itemsMap.get(id) || []);
+    const invoice = mapInvoiceRow(updRow, itemsMap.get(id) || []);
+    const result = { invoice, stockWarnings };
+
+    if (isFinalizing && idempotencyKey) {
+      await client.query(
+        `INSERT INTO stock_idempotency (idempotency_key, operation_type, request_hash, result_summary, actor)
+         VALUES ($1, 'INVOICE_FINALIZE', $2, $3::jsonb, $4)`,
+        [idempotencyKey, requestHash, JSON.stringify(result), actor || 'admin']
+      );
+    }
+
+    return { ...result, replayed: false };
   });
 }
 
@@ -1246,23 +2002,541 @@ export async function recordPayment(id, body, actor) {
   });
 }
 
-export async function cancelInvoice(id, reason, actor) {
+async function computeReturnableState(invoiceId, client = null) {
+  const sqlText = `
+    SELECT
+      m.product_id,
+      p.catalog_key,
+      p.name AS product_name,
+      m.return_operation_id,
+      m.movement_type,
+      m.quantity_delta,
+      m.previous_balance,
+      m.new_balance,
+      m.actor,
+      m.reason,
+      m.created_at
+    FROM stock_movements m
+    JOIN products p ON p.id = m.product_id
+    WHERE m.invoice_id = $1
+      AND m.movement_type IN ('INVOICE_DEDUCTION', 'GOODS_RETURN_RESTORE', 'INVOICE_CANCEL_RESTORE')
+    ORDER BY m.created_at ASC, m.id ASC
+  `;
+  const rows = client ? (await client.query(sqlText, [invoiceId])).rows : await query(sqlText, [invoiceId]);
+
+  const byProduct = new Map();
+  const byOp = new Map();
+
+  for (const r of rows) {
+    const pid = String(r.product_id).toLowerCase();
+    const delta = new Decimal(r.quantity_delta).toDecimalPlaces(3);
+    if (!byProduct.has(pid)) {
+      byProduct.set(pid, {
+        productId: r.product_id,
+        catalogKey: r.catalog_key || null,
+        productName: r.product_name,
+        deducted: new Decimal(0),
+        returned: new Decimal(0),
+        cancelRestored: new Decimal(0),
+        unit: 'KGS'
+      });
+    }
+    const entry = byProduct.get(pid);
+
+    if (r.movement_type === 'INVOICE_DEDUCTION') {
+      entry.deducted = entry.deducted.plus(delta.abs()).toDecimalPlaces(3);
+    } else if (r.movement_type === 'GOODS_RETURN_RESTORE') {
+      entry.returned = entry.returned.plus(delta).toDecimalPlaces(3);
+    } else if (r.movement_type === 'INVOICE_CANCEL_RESTORE') {
+      entry.cancelRestored = entry.cancelRestored.plus(delta).toDecimalPlaces(3);
+    }
+
+    if (r.return_operation_id && (r.movement_type === 'GOODS_RETURN_RESTORE' || r.movement_type === 'INVOICE_CANCEL_RESTORE')) {
+      const opId = String(r.return_operation_id);
+      if (!byOp.has(opId)) {
+        byOp.set(opId, {
+          returnOperationId: opId,
+          movementType: r.movement_type,
+          reason: r.reason,
+          actor: r.actor,
+          createdAt: toIsoString(r.created_at),
+          items: []
+        });
+      }
+      byOp.get(opId).items.push({
+        productId: r.product_id,
+        productName: r.product_name,
+        quantityDelta: num(delta.toFixed(3), 0),
+        quantityDeltaDisplay: delta.toFixed(3),
+        previousBalanceDisplay: new Decimal(r.previous_balance).toDecimalPlaces(3).toFixed(3),
+        newBalanceDisplay: new Decimal(r.new_balance).toDecimalPlaces(3).toFixed(3),
+        unit: 'KGS'
+      });
+    }
+  }
+
+  let totalDeducted = new Decimal(0);
+  let totalReturned = new Decimal(0);
+  let totalCancelRestored = new Decimal(0);
+  let totalRemaining = new Decimal(0);
+
+  const items = [];
+  for (const e of byProduct.values()) {
+    if (e.deducted.lte(0)) continue;
+    const restored = e.returned.plus(e.cancelRestored).toDecimalPlaces(3);
+    const remaining = e.deducted.minus(restored).toDecimalPlaces(3);
+    const safeRemaining = remaining.lt(0) ? new Decimal(0) : remaining;
+
+    totalDeducted = totalDeducted.plus(e.deducted).toDecimalPlaces(3);
+    totalReturned = totalReturned.plus(e.returned).toDecimalPlaces(3);
+    totalCancelRestored = totalCancelRestored.plus(e.cancelRestored).toDecimalPlaces(3);
+    totalRemaining = totalRemaining.plus(safeRemaining).toDecimalPlaces(3);
+
+    items.push({
+      productId: e.productId,
+      catalogKey: e.catalogKey,
+      productName: e.productName,
+      deductedQty: num(e.deducted.toFixed(3), 0),
+      deductedQtyDisplay: e.deducted.toFixed(3),
+      returnedQty: num(e.returned.toFixed(3), 0),
+      returnedQtyDisplay: e.returned.toFixed(3),
+      cancelRestoredQty: num(e.cancelRestored.toFixed(3), 0),
+      cancelRestoredQtyDisplay: e.cancelRestored.toFixed(3),
+      restoredQty: num(restored.toFixed(3), 0),
+      restoredQtyDisplay: restored.toFixed(3),
+      remainingQty: num(safeRemaining.toFixed(3), 0),
+      remainingQtyDisplay: safeRemaining.toFixed(3),
+      unit: 'KGS'
+    });
+  }
+
+  items.sort((a, b) => a.productName.localeCompare(b.productName));
+  const returnHistory = Array.from(byOp.values()).sort(
+    (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+  );
+
+  return {
+    hasStockDeductions: items.length > 0,
+    totalDeductedQty: num(totalDeducted.toFixed(3), 0),
+    totalDeductedQtyDisplay: totalDeducted.toFixed(3),
+    totalReturnedQty: num(totalReturned.toFixed(3), 0),
+    totalReturnedQtyDisplay: totalReturned.toFixed(3),
+    totalCancelRestoredQty: num(totalCancelRestored.toFixed(3), 0),
+    totalCancelRestoredQtyDisplay: totalCancelRestored.toFixed(3),
+    totalRemainingQty: num(totalRemaining.toFixed(3), 0),
+    totalRemainingQtyDisplay: totalRemaining.toFixed(3),
+    items,
+    returnHistory
+  };
+}
+
+function aggregateRestoreItems(rawItems, labelPrefix = 'Return') {
+  if (!Array.isArray(rawItems) || rawItems.length === 0) {
+    throw makeAppError(400, `${labelPrefix} must include at least one product and positive quantity.`);
+  }
+  const agg = new Map();
+  for (let i = 0; i < rawItems.length; i++) {
+    const it = rawItems[i];
+    const pidRaw = String(it?.productId || '').trim();
+    if (!isValidUuid(pidRaw)) {
+      throw makeAppError(400, `${labelPrefix} item #${i + 1} has an invalid productId UUID.`);
+    }
+    const qtyDec = parseStrictKgDecimal(it?.quantity, `${labelPrefix} quantity for item #${i + 1}`, {
+      allowZero: false
+    });
+    const pidKey = pidRaw.toLowerCase();
+    const prev = agg.get(pidKey) || new Decimal(0);
+    agg.set(pidKey, prev.plus(qtyDec).toDecimalPlaces(3));
+  }
+  return agg;
+}
+
+export async function getInvoiceReturnable(id) {
+  if (!isValidUuid(id)) return null;
+  const invRows = await query(
+    `SELECT id, invoice_number, status, stock_deducted_at FROM invoices WHERE id = $1 LIMIT 1`,
+    [id]
+  );
+  if (invRows.length === 0) return null;
+  const inv = invRows[0];
+  const state = await computeReturnableState(id);
+  return {
+    invoiceId: inv.id,
+    invoiceNumber: inv.invoice_number,
+    status: inv.status,
+    stockDeductedAt: toIsoString(inv.stock_deducted_at),
+    ...state
+  };
+}
+
+export async function recordGoodsReturn(id, body, actor) {
   if (!isValidUuid(id)) {
     throw makeAppError(404, 'Invoice not found.');
   }
-  const cleanReason = String(reason || '').trim();
+  const idempotencyKey = parseIdempotencyKey(body?.idempotencyKey);
+  const cleanReason = String(body?.reason || '').trim();
+  if (!cleanReason) {
+    throw makeAppError(400, 'A reason is mandatory for goods returns.');
+  }
+  if (cleanReason.length > 500) {
+    throw makeAppError(400, 'Return reason cannot exceed 500 characters.');
+  }
+  if (body?.physicallyReceived !== true) {
+    throw makeAppError(400, 'You must confirm that the returned goods have been physically received.');
+  }
+  if (body?.resaleSuitable !== true) {
+    throw makeAppError(400, 'You must confirm that the returned goods are in resale-suitable condition.');
+  }
+
+  const aggregated = aggregateRestoreItems(body?.items, 'Return');
+  const sortedIds = Array.from(aggregated.keys()).sort();
+  const canonicalItems = sortedIds.map((pid) => ({
+    productId: pid,
+    quantity: aggregated.get(pid).toFixed(3)
+  }));
+  const requestHash = hashCanonicalRequest({
+    operationType: 'GOODS_RETURN_RESTORE',
+    invoiceId: String(id).toLowerCase(),
+    items: canonicalItems,
+    reason: cleanReason,
+    physicallyReceived: true,
+    resaleSuitable: true
+  });
+
+  return withStockRetryTx(async (client) => {
+    // Lock order: invoices -> products (sorted UUID ASC)
+    const invRes = await client.query(`SELECT * FROM invoices WHERE id = $1 FOR UPDATE`, [id]);
+    if (invRes.rows.length === 0) {
+      throw makeAppError(404, 'Invoice not found.');
+    }
+    const inv = invRes.rows[0];
+
+    const replay = await checkIdempotencyTx(client, idempotencyKey, 'GOODS_RETURN_RESTORE', requestHash);
+    if (replay) {
+      return { ...replay, replayed: true };
+    }
+
+    if (inv.status === 'draft') {
+      throw makeAppError(409, 'Draft invoices do not have deducted stock to return.');
+    }
+
+    const beforeState = await computeReturnableState(id, client);
+    if (!beforeState.hasStockDeductions) {
+      throw makeAppError(
+        409,
+        'This historical invoice has no recorded stock deductions and cannot restore stock.'
+      );
+    }
+
+    const returnableByPid = new Map(
+      beforeState.items.map((it) => [String(it.productId).toLowerCase(), it])
+    );
+    for (const pid of sortedIds) {
+      const eligible = returnableByPid.get(pid);
+      if (!eligible) {
+        throw makeAppError(400, 'One or more products were not deducted on this invoice and cannot be returned.');
+      }
+      const reqDec = aggregated.get(pid);
+      const remDec = new Decimal(eligible.remainingQtyDisplay);
+      if (reqDec.gt(remDec)) {
+        throw makeAppError(
+          409,
+          `Return quantity (${reqDec.toFixed(3)} KGS) for "${eligible.productName}" exceeds remaining returnable quantity (${remDec.toFixed(3)} KGS).`
+        );
+      }
+    }
+
+    const prodRes = await client.query(
+      `SELECT * FROM products WHERE id = ANY($1::uuid[]) ORDER BY id ASC FOR UPDATE`,
+      [sortedIds]
+    );
+    const lockedProducts = new Map(prodRes.rows.map((p) => [String(p.id).toLowerCase(), p]));
+    if (lockedProducts.size !== sortedIds.length) {
+      throw makeAppError(400, 'Unknown product ID in return request.');
+    }
+
+    const returnOperationId = crypto.randomUUID();
+    const restoredItems = [];
+
+    for (const pid of sortedIds) {
+      const prod = lockedProducts.get(pid);
+      const qtyDec = aggregated.get(pid);
+      const prevDec = new Decimal(prod.stock_qty ?? 0).toDecimalPlaces(3);
+      const nextDec = prevDec.plus(qtyDec).toDecimalPlaces(3);
+      if (nextDec.abs().gt(NUMERIC_16_3_MAX)) {
+        throw makeAppError(400, `Resulting stock balance for "${prod.name}" exceeds supported NUMERIC(16,3) limit.`);
+      }
+
+      await client.query(`UPDATE products SET stock_qty = $1 WHERE id = $2`, [
+        nextDec.toFixed(3),
+        prod.id
+      ]);
+
+      const movKey = `ret:${returnOperationId}:${prod.id}`;
+      await client.query(
+        `INSERT INTO stock_movements (
+          product_id, invoice_id, invoice_number, return_operation_id,
+          movement_type, quantity_delta, previous_balance, new_balance,
+          unit, actor, reason, idempotency_key
+        ) VALUES (
+          $1, $2, $3, $4,
+          'GOODS_RETURN_RESTORE', $5, $6, $7,
+          'KGS', $8, $9, $10
+        )`,
+        [
+          prod.id,
+          inv.id,
+          inv.invoice_number,
+          returnOperationId,
+          qtyDec.toFixed(3),
+          prevDec.toFixed(3),
+          nextDec.toFixed(3),
+          actor || 'admin',
+          cleanReason,
+          movKey
+        ]
+      );
+
+      restoredItems.push({
+        productId: prod.id,
+        productName: prod.name,
+        quantityDelta: num(qtyDec.toFixed(3), 0),
+        quantityDeltaDisplay: qtyDec.toFixed(3),
+        previousBalanceDisplay: prevDec.toFixed(3),
+        newBalanceDisplay: nextDec.toFixed(3),
+        unit: 'KGS'
+      });
+    }
+
+    const summaryText = restoredItems.map((r) => `${r.productName} +${r.quantityDeltaDisplay} KGS`).join(', ');
+    await insertAuditTx(client, {
+      actor,
+      action: 'GOODS_RETURN_RECORDED',
+      entityType: 'invoice',
+      entityId: id,
+      details: `Goods return on Invoice #${inv.invoice_number} (${summaryText}). Reason: ${cleanReason}`
+    });
+
+    const afterState = await computeReturnableState(id, client);
+    const result = {
+      invoiceId: inv.id,
+      invoiceNumber: inv.invoice_number,
+      returnOperationId,
+      restoredItems,
+      returnable: {
+        invoiceId: inv.id,
+        invoiceNumber: inv.invoice_number,
+        status: inv.status,
+        stockDeductedAt: toIsoString(inv.stock_deducted_at),
+        ...afterState
+      }
+    };
+
+    await client.query(
+      `INSERT INTO stock_idempotency (idempotency_key, operation_type, request_hash, result_summary, actor)
+       VALUES ($1, 'GOODS_RETURN_RESTORE', $2, $3::jsonb, $4)`,
+      [idempotencyKey, requestHash, JSON.stringify(result), actor || 'admin']
+    );
+
+    return { ...result, replayed: false };
+  });
+}
+
+export async function cancelInvoice(id, payloadOrReason, actor) {
+  if (!isValidUuid(id)) {
+    throw makeAppError(404, 'Invoice not found.');
+  }
+  const body = typeof payloadOrReason === 'object' && payloadOrReason !== null
+    ? payloadOrReason
+    : { reason: payloadOrReason };
+
+  const cleanReason = String(body?.reason || '').trim();
   if (!cleanReason) {
     throw makeAppError(400, 'Please provide a reason for cancellation.');
   }
+  if (cleanReason.length > 500) {
+    throw makeAppError(400, 'Cancellation reason cannot exceed 500 characters.');
+  }
 
-  return withTransaction(async (client) => {
+  const hasIdemKey = body?.idempotencyKey !== undefined;
+  const idempotencyKey = hasIdemKey ? parseIdempotencyKey(body.idempotencyKey) : null;
+  const hasRestoreFlag = body?.restoreStock !== undefined;
+  if (hasRestoreFlag && typeof body.restoreStock !== 'boolean') {
+    throw makeAppError(400, 'restoreStock must be a boolean (true or false).');
+  }
+
+  return withStockRetryTx(async (client) => {
+    // Lock order: invoices -> products (sorted UUID ASC)
     const curRes = await client.query(`SELECT * FROM invoices WHERE id = $1 FOR UPDATE`, [id]);
     if (curRes.rows.length === 0) {
       throw makeAppError(404, 'Invoice not found.');
     }
     const inv = curRes.rows[0];
+
+    const isDraft = inv.status === 'draft';
+    const restoreStock = isDraft ? false : body.restoreStock;
+    const stockConditionConfirmed = Boolean(body?.stockConditionConfirmed === true);
+    const hasExplicitEligible = body?.eligibleItems !== undefined && body?.eligibleItems !== null;
+
+    let explicitAgg = null;
+    if (!isDraft && restoreStock === true && hasExplicitEligible) {
+      explicitAgg = aggregateRestoreItems(body.eligibleItems, 'Eligible restoration');
+    }
+
+    // Build canonical hash for finalized/cancelled invoice idempotency check
+    let requestHash = null;
+    if (idempotencyKey && !isDraft) {
+      const eligibleCanonical = explicitAgg
+        ? Array.from(explicitAgg.keys())
+            .sort()
+            .map((pid) => ({ productId: pid, quantity: explicitAgg.get(pid).toFixed(3) }))
+        : null;
+      requestHash = hashCanonicalRequest({
+        operationType: 'INVOICE_CANCEL_RESTORE',
+        invoiceId: String(id).toLowerCase(),
+        reason: cleanReason,
+        restoreStock: Boolean(restoreStock),
+        stockConditionConfirmed: restoreStock === true ? stockConditionConfirmed : false,
+        eligibleItems: eligibleCanonical
+      });
+
+      const replay = await checkIdempotencyTx(client, idempotencyKey, 'INVOICE_CANCEL_RESTORE', requestHash);
+      if (replay) {
+        return { ...replay, replayed: true };
+      }
+    }
+
     if (inv.status === 'cancelled') {
       throw makeAppError(409, 'Invoice is already cancelled.');
+    }
+
+    if (!isDraft) {
+      if (!hasRestoreFlag) {
+        throw makeAppError(
+          400,
+          'Please explicitly choose whether to restore eligible stock (restoreStock: true or false).'
+        );
+      }
+      if (!idempotencyKey) {
+        throw makeAppError(
+          400,
+          'A valid idempotencyKey is required when cancelling a finalized invoice.'
+        );
+      }
+    }
+
+    let returnOperationId = null;
+    const restoredItems = [];
+
+    if (!isDraft && restoreStock === true) {
+      if (!stockConditionConfirmed) {
+        throw makeAppError(
+          400,
+          'You must confirm that the goods were never dispatched or have physically returned in resale-suitable condition.'
+        );
+      }
+
+      const beforeState = await computeReturnableState(id, client);
+      if (!beforeState.hasStockDeductions) {
+        throw makeAppError(
+          409,
+          'This historical invoice has no recorded stock deductions and cannot restore stock. Cancel without restoring stock instead.'
+        );
+      }
+      if (new Decimal(beforeState.totalRemainingQtyDisplay).lte(0)) {
+        throw makeAppError(
+          409,
+          'All deducted stock for this invoice has already been restored. Cancel without restoring stock instead.'
+        );
+      }
+
+      const returnableByPid = new Map(
+        beforeState.items.map((it) => [String(it.productId).toLowerCase(), it])
+      );
+
+      let toRestoreMap;
+      if (explicitAgg) {
+        toRestoreMap = explicitAgg;
+        for (const [pid, reqDec] of toRestoreMap.entries()) {
+          const eligible = returnableByPid.get(pid);
+          if (!eligible) {
+            throw makeAppError(400, 'One or more eligible products were not deducted on this invoice.');
+          }
+          const remDec = new Decimal(eligible.remainingQtyDisplay);
+          if (reqDec.gt(remDec)) {
+            throw makeAppError(
+              409,
+              `Eligible restoration quantity (${reqDec.toFixed(3)} KGS) for "${eligible.productName}" exceeds remaining returnable quantity (${remDec.toFixed(3)} KGS).`
+            );
+          }
+        }
+      } else {
+        toRestoreMap = new Map();
+        for (const it of beforeState.items) {
+          const remDec = new Decimal(it.remainingQtyDisplay);
+          if (remDec.gt(0)) {
+            toRestoreMap.set(String(it.productId).toLowerCase(), remDec);
+          }
+        }
+      }
+
+      const sortedIds = Array.from(toRestoreMap.keys()).sort();
+      const prodRes = await client.query(
+        `SELECT * FROM products WHERE id = ANY($1::uuid[]) ORDER BY id ASC FOR UPDATE`,
+        [sortedIds]
+      );
+      const lockedProducts = new Map(prodRes.rows.map((p) => [String(p.id).toLowerCase(), p]));
+
+      returnOperationId = crypto.randomUUID();
+      for (const pid of sortedIds) {
+        const prod = lockedProducts.get(pid);
+        const qtyDec = toRestoreMap.get(pid);
+        const prevDec = new Decimal(prod.stock_qty ?? 0).toDecimalPlaces(3);
+        const nextDec = prevDec.plus(qtyDec).toDecimalPlaces(3);
+        if (nextDec.abs().gt(NUMERIC_16_3_MAX)) {
+          throw makeAppError(400, `Resulting stock balance for "${prod.name}" exceeds supported NUMERIC(16,3) limit.`);
+        }
+
+        await client.query(`UPDATE products SET stock_qty = $1 WHERE id = $2`, [
+          nextDec.toFixed(3),
+          prod.id
+        ]);
+
+        const movKey = `cancel:${returnOperationId}:${prod.id}`;
+        await client.query(
+          `INSERT INTO stock_movements (
+            product_id, invoice_id, invoice_number, return_operation_id,
+            movement_type, quantity_delta, previous_balance, new_balance,
+            unit, actor, reason, idempotency_key
+          ) VALUES (
+            $1, $2, $3, $4,
+            'INVOICE_CANCEL_RESTORE', $5, $6, $7,
+            'KGS', $8, $9, $10
+          )`,
+          [
+            prod.id,
+            inv.id,
+            inv.invoice_number,
+            returnOperationId,
+            qtyDec.toFixed(3),
+            prevDec.toFixed(3),
+            nextDec.toFixed(3),
+            actor || 'admin',
+            cleanReason,
+            movKey
+          ]
+        );
+
+        restoredItems.push({
+          productId: prod.id,
+          productName: prod.name,
+          quantityDelta: num(qtyDec.toFixed(3), 0),
+          quantityDeltaDisplay: qtyDec.toFixed(3),
+          previousBalanceDisplay: prevDec.toFixed(3),
+          newBalanceDisplay: nextDec.toFixed(3),
+          unit: 'KGS'
+        });
+      }
     }
 
     const updRes = await client.query(
@@ -1279,16 +2553,37 @@ export async function cancelInvoice(id, reason, actor) {
       [id]
     );
 
+    const stockNote = isDraft
+      ? 'Draft cancelled (no stock deducted/restored).'
+      : restoreStock
+        ? `Restored stock: ${restoredItems.map((r) => `${r.productName} +${r.quantityDeltaDisplay} KGS`).join(', ')}.`
+        : 'Cancelled without restoring stock.';
+
     await insertAuditTx(client, {
       actor,
       action: 'INVOICE_CANCELLED',
       entityType: 'invoice',
       entityId: id,
-      details: `Cancelled Invoice #${inv.invoice_number}. Reason: ${cleanReason}`
+      details: `Cancelled Invoice #${inv.invoice_number}. ${stockNote} Reason: ${cleanReason}`
     });
 
     const itemsMap = await fetchItemsByInvoiceIds([id], client);
-    return mapInvoiceRow(updRes.rows[0], itemsMap.get(id) || []);
+    const result = {
+      invoice: mapInvoiceRow(updRes.rows[0], itemsMap.get(id) || []),
+      restoreStock: Boolean(restoreStock),
+      returnOperationId,
+      restoredItems
+    };
+
+    if (idempotencyKey && !isDraft) {
+      await client.query(
+        `INSERT INTO stock_idempotency (idempotency_key, operation_type, request_hash, result_summary, actor)
+         VALUES ($1, 'INVOICE_CANCEL_RESTORE', $2, $3::jsonb, $4)`,
+        [idempotencyKey, requestHash, JSON.stringify(result), actor || 'admin']
+      );
+    }
+
+    return { ...result, replayed: false };
   });
 }
 

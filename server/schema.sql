@@ -104,6 +104,8 @@ CREATE TABLE IF NOT EXISTS products (
   unit TEXT NOT NULL DEFAULT 'KGS' CHECK (length(trim(unit)) > 0),
   rate NUMERIC(14, 2) CHECK (rate IS NULL OR rate >= 0),
   tax_rate NUMERIC(5, 2) NOT NULL DEFAULT 0 CHECK (tax_rate >= 0 AND tax_rate <= 100),
+  stock_qty NUMERIC(16, 3) NOT NULL DEFAULT 0,
+  low_stock_threshold NUMERIC(16, 3) NOT NULL DEFAULT 0 CHECK (low_stock_threshold >= 0),
   active BOOLEAN NOT NULL DEFAULT true,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -165,6 +167,7 @@ CREATE TABLE IF NOT EXISTS invoices (
   settings_snapshot JSONB,
 
   finalized_at TIMESTAMPTZ,
+  stock_deducted_at TIMESTAMPTZ,
   cancelled_at TIMESTAMPTZ,
   cancellation_reason TEXT NOT NULL DEFAULT '',
 
@@ -335,3 +338,84 @@ CREATE TABLE IF NOT EXISTS revoked_sessions (
 
 CREATE INDEX IF NOT EXISTS idx_revoked_sessions_expires_at
   ON revoked_sessions (expires_at);
+
+-- ----------------------------------------------------------------------------
+-- 11. stock_movements (immutable append-only stock movement ledger)
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS stock_movements (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  product_id UUID NOT NULL REFERENCES products(id) ON DELETE RESTRICT,
+  invoice_id UUID REFERENCES invoices(id) ON DELETE RESTRICT,
+  invoice_number TEXT NOT NULL DEFAULT '',
+  return_operation_id UUID,
+  movement_type TEXT NOT NULL CHECK (movement_type IN (
+    'STOCK_IN',
+    'INVOICE_DEDUCTION',
+    'INVOICE_CANCEL_RESTORE',
+    'GOODS_RETURN_RESTORE',
+    'ADJUSTMENT_IN',
+    'ADJUSTMENT_OUT'
+  )),
+  quantity_delta NUMERIC(16, 3) NOT NULL CHECK (quantity_delta <> 0),
+  previous_balance NUMERIC(16, 3) NOT NULL,
+  new_balance NUMERIC(16, 3) NOT NULL,
+  unit TEXT NOT NULL CHECK (unit = 'KGS'),
+  actor TEXT NOT NULL CHECK (length(trim(actor)) > 0),
+  reason TEXT NOT NULL DEFAULT '',
+  idempotency_key TEXT NOT NULL UNIQUE CHECK (length(trim(idempotency_key)) BETWEEN 8 AND 160),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+
+  CONSTRAINT chk_stock_balance_math CHECK (previous_balance + quantity_delta = new_balance),
+  CONSTRAINT chk_stock_direction CHECK (
+    (movement_type IN ('STOCK_IN', 'INVOICE_CANCEL_RESTORE', 'GOODS_RETURN_RESTORE', 'ADJUSTMENT_IN') AND quantity_delta > 0)
+    OR
+    (movement_type IN ('INVOICE_DEDUCTION', 'ADJUSTMENT_OUT') AND quantity_delta < 0)
+  ),
+  CONSTRAINT chk_stock_invoice_ref CHECK (
+    (movement_type IN ('INVOICE_DEDUCTION', 'INVOICE_CANCEL_RESTORE', 'GOODS_RETURN_RESTORE') AND invoice_id IS NOT NULL)
+    OR
+    (movement_type IN ('STOCK_IN', 'ADJUSTMENT_IN', 'ADJUSTMENT_OUT') AND invoice_id IS NULL)
+  ),
+  CONSTRAINT chk_stock_reason_required CHECK (
+    movement_type NOT IN ('ADJUSTMENT_IN', 'ADJUSTMENT_OUT', 'INVOICE_CANCEL_RESTORE', 'GOODS_RETURN_RESTORE')
+    OR length(trim(reason)) > 0
+  ),
+  CONSTRAINT chk_stock_return_op CHECK (
+    movement_type NOT IN ('INVOICE_CANCEL_RESTORE', 'GOODS_RETURN_RESTORE')
+    OR return_operation_id IS NOT NULL
+  )
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_stock_movements_invoice_deduction
+  ON stock_movements (invoice_id, product_id)
+  WHERE movement_type = 'INVOICE_DEDUCTION';
+
+CREATE INDEX IF NOT EXISTS idx_stock_movements_product_created
+  ON stock_movements (product_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_stock_movements_invoice_product
+  ON stock_movements (invoice_id, product_id, movement_type)
+  WHERE invoice_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_stock_movements_return_op
+  ON stock_movements (return_operation_id)
+  WHERE return_operation_id IS NOT NULL;
+
+-- ----------------------------------------------------------------------------
+-- 12. stock_idempotency (immutable idempotency registry)
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS stock_idempotency (
+  idempotency_key TEXT PRIMARY KEY CHECK (length(trim(idempotency_key)) BETWEEN 8 AND 160),
+  operation_type TEXT NOT NULL CHECK (operation_type IN (
+    'STOCK_IN',
+    'ADJUSTMENT_IN',
+    'ADJUSTMENT_OUT',
+    'INVOICE_FINALIZE',
+    'INVOICE_CANCEL_RESTORE',
+    'GOODS_RETURN_RESTORE'
+  )),
+  request_hash TEXT NOT NULL CHECK (length(request_hash) = 64),
+  result_summary JSONB NOT NULL,
+  actor TEXT NOT NULL CHECK (length(trim(actor)) > 0),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);

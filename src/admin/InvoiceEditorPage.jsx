@@ -1,4 +1,5 @@
-import React, { useEffect, useState, useRef } from 'react';
+import React, { useEffect, useState, useRef, useMemo } from 'react';
+import Decimal from 'decimal.js';
 import {
   Plus,
   Trash2,
@@ -15,9 +16,16 @@ import {
   Copy,
   Ban,
   AlertTriangle,
-  ArrowLeft
+  ArrowLeft,
+  RotateCcw,
+  X
 } from 'lucide-react';
 import { adminApi } from './adminApi';
+import {
+  resolvePendingOpKey,
+  clearPendingOpKey,
+  isUncertainOutcomeError
+} from './pendingOpKey';
 import InvoiceSheet from '../invoice/InvoiceSheet';
 import { downloadInvoicePdf, shareInvoiceViaWhatsApp } from './shareInvoice';
 import {
@@ -27,10 +35,10 @@ import {
 } from '../invoice/calculations';
 import {
   INDIAN_STATES,
-  UNIT_OPTIONS,
-  TAX_RATE_OPTIONS,
-  INVOICE_PRODUCT_PRESETS
+  TAX_RATE_OPTIONS
 } from '../invoice/defaults';
+
+const DECIMAL_3_RE = /^\d+(\.\d{1,3})?$/;
 
 function todayIso() {
   return new Date().toISOString().slice(0, 10);
@@ -45,6 +53,7 @@ function addDaysIso(dateStr, days) {
 
 function makeEmptyRow() {
   return {
+    productId: '',
     name: '',
     description: '',
     hsn: '',
@@ -55,40 +64,218 @@ function makeEmptyRow() {
   };
 }
 
+function makeFinalizeKey() {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `inv-fin:${crypto.randomUUID()}`;
+  }
+  return `inv-fin:${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
+}
+
+function makeOpKey(prefix) {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `${prefix}:${crypto.randomUUID()}`;
+  }
+  return `${prefix}:${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
+}
+
+function formatIst(iso) {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso);
+  return d.toLocaleString('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: true
+  });
+}
+
+function computeProjectedStockWarnings(items, stockByProductId) {
+  const aggregated = new Map();
+  for (const it of items || []) {
+    const pid = String(it?.productId || '').trim().toLowerCase();
+    if (!pid) continue;
+    const rawQty = String(it?.quantity ?? '').trim();
+    if (!rawQty || !DECIMAL_3_RE.test(rawQty)) continue;
+    const qtyDec = new Decimal(rawQty);
+    if (!qtyDec.isFinite() || qtyDec.lte(0)) continue;
+    const existing = aggregated.get(pid) || { qty: new Decimal(0), rowCount: 0 };
+    existing.qty = existing.qty.plus(qtyDec).toDecimalPlaces(3);
+    existing.rowCount += 1;
+    aggregated.set(pid, existing);
+  }
+
+  const warnings = [];
+  for (const [pid, entry] of aggregated.entries()) {
+    const stock = stockByProductId.get(pid);
+    if (!stock) continue;
+    const availDec = new Decimal(stock.stockQtyDisplay ?? stock.stockQty ?? 0).toDecimalPlaces(3);
+    const reqDec = entry.qty;
+    if (reqDec.lte(availDec)) continue;
+
+    const newBalDec = availDec.minus(reqDec).toDecimalPlaces(3);
+    const existingShortageDec = availDec.lt(0) ? availDec.abs().toDecimalPlaces(3) : new Decimal(0);
+    const totalShortageDec = reqDec.minus(availDec).toDecimalPlaces(3);
+    const additionalShortageDec = totalShortageDec.minus(existingShortageDec).toDecimalPlaces(3);
+
+    warnings.push({
+      productId: stock.productId,
+      productName: stock.name,
+      unit: stock.unit || 'KGS',
+      rowCount: entry.rowCount,
+      availableQtyDisplay: availDec.toFixed(3),
+      requestedQtyDisplay: reqDec.toFixed(3),
+      existingShortageDisplay: existingShortageDec.toFixed(3),
+      additionalShortageDisplay: additionalShortageDec.toFixed(3),
+      totalShortageDisplay: totalShortageDec.toFixed(3),
+      newBalanceDisplay: newBalDec.toFixed(3)
+    });
+  }
+  return warnings;
+}
+
+function buildFinalizeFingerprint({ isNew, invoiceId, invoice, validItems }) {
+  return JSON.stringify({
+    mode: isNew ? 'create' : 'update',
+    invoiceId: isNew ? null : String(invoiceId || '').toLowerCase(),
+    invoiceNumber: String(invoice.invoiceNumber || '').trim() || 'AUTO',
+    invoiceDate: String(invoice.invoiceDate || ''),
+    dueDate: String(invoice.dueDate || ''),
+    vehicleNumber: String(invoice.vehicleNumber || '').trim().toUpperCase(),
+    billTo: {
+      name: String(invoice.billTo?.name || '').trim(),
+      address: String(invoice.billTo?.address || '').trim(),
+      placeOfSupply: String(invoice.billTo?.placeOfSupply || '').trim(),
+      mobile: String(invoice.billTo?.mobile || '').trim(),
+      gstin: String(invoice.billTo?.gstin || '').trim().toUpperCase()
+    },
+    shipToSameAsBill: Boolean(invoice.shipToSameAsBill),
+    shipTo: {
+      name: String(invoice.shipTo?.name || '').trim(),
+      address: String(invoice.shipTo?.address || '').trim()
+    },
+    receivedAmount: String(invoice.receivedAmount === '' ? '0' : invoice.receivedAmount),
+    items: validItems.map((it) => ({
+      productId: String(it.productId || '').toLowerCase(),
+      description: String(it.description || '').trim(),
+      quantity: new Decimal(String(it.quantity).trim()).toDecimalPlaces(3).toFixed(3),
+      unit: String(it.unit || 'KGS').toUpperCase(),
+      rate: new Decimal(it.rate === '' || it.rate === null || it.rate === undefined ? 0 : it.rate)
+        .toDecimalPlaces(2, Decimal.ROUND_HALF_UP)
+        .toFixed(2),
+      taxRate: new Decimal(it.taxRate === '' || it.taxRate === null || it.taxRate === undefined ? 0 : it.taxRate)
+        .toDecimalPlaces(2, Decimal.ROUND_HALF_UP)
+        .toFixed(2)
+    }))
+  });
+}
+
 export default function InvoiceEditorPage({ invoiceId, onNavigate }) {
-  const isNew = !invoiceId;
+  const isRouteNew = !invoiceId;
   const [settings, setSettings] = useState(null);
   const [customers, setCustomers] = useState([]);
   const [catalogProducts, setCatalogProducts] = useState([]);
+  const [stockList, setStockList] = useState([]);
   const [invoice, setInvoice] = useState(null);
   const [shareLinks, setShareLinks] = useState([]);
   const [history, setHistory] = useState([]);
+  const [finalizedWarnings, setFinalizedWarnings] = useState([]);
   const [mode, setMode] = useState('edit'); // 'edit' | 'preview'
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState({ type: '', text: '' });
   const [paymentInput, setPaymentInput] = useState('');
   const [cancelReason, setCancelReason] = useState('');
-  const [showCancelBox, setShowCancelBox] = useState(false);
+  const [showCancelModal, setShowCancelModal] = useState(false);
+  const [cancelMode, setCancelMode] = useState('no-restore'); // 'restore' | 'no-restore'
+  const [cancelConfirmCondition, setCancelConfirmCondition] = useState(false);
+  const [cancelEligibleQty, setCancelEligibleQty] = useState({});
+  const [cancelling, setCancelling] = useState(false);
+  const [cancelError, setCancelError] = useState('');
+
+  const [returnable, setReturnable] = useState(null);
+  const [showReturnModal, setShowReturnModal] = useState(false);
+  const [returnQtys, setReturnQtys] = useState({});
+  const [returnReason, setReturnReason] = useState('');
+  const [returnPhysicalOk, setReturnPhysicalOk] = useState(false);
+  const [returnResaleOk, setReturnResaleOk] = useState(false);
+  const [returning, setReturning] = useState(false);
+  const [returnError, setReturnError] = useState('');
+
   const [shareDays, setShareDays] = useState(7);
   const [previewScale, setPreviewScale] = useState(1);
   const previewContainerRef = useRef(null);
+  const finalizeKeyRef = useRef({ fingerprint: '', key: '' });
+  const returnKeyRef = useRef({ fingerprint: '', key: '' });
+  const cancelKeyRef = useRef({ fingerprint: '', key: '' });
+
+  const stockByProductId = useMemo(() => {
+    const map = new Map();
+    for (const s of stockList) {
+      map.set(String(s.productId).toLowerCase(), s);
+    }
+    return map;
+  }, [stockList]);
+
+  const productById = useMemo(() => {
+    const map = new Map();
+    for (const p of catalogProducts) {
+      map.set(String(p.id).toLowerCase(), p);
+    }
+    return map;
+  }, [catalogProducts]);
+
+  const refreshStock = async () => {
+    try {
+      const res = await adminApi.listStock();
+      setStockList(res.stock || []);
+    } catch {
+      // Advisory refresh failure must not block editing
+    }
+  };
+
+  const refreshReturnable = async (id) => {
+    if (!id) {
+      setReturnable(null);
+      return;
+    }
+    try {
+      const data = await adminApi.getInvoiceReturnable(id);
+      setReturnable(data);
+    } catch {
+      // Keep UI usable if refresh fails
+    }
+  };
 
   useEffect(() => {
+    finalizeKeyRef.current = { fingerprint: '', key: '' };
+    returnKeyRef.current = { fingerprint: '', key: '' };
+    cancelKeyRef.current = { fingerprint: '', key: '' };
+    setFinalizedWarnings([]);
+    setReturnable(null);
+    setShowReturnModal(false);
+    setShowCancelModal(false);
+    setFeedback({ type: '', text: '' });
+
     const load = async () => {
       setLoading(true);
       try {
-        const [setRes, custRes, prodRes] = await Promise.all([
+        const [setRes, custRes, prodRes, stockRes] = await Promise.all([
           adminApi.getSettings(),
           adminApi.listCustomers(),
-          adminApi.listProducts()
+          adminApi.listProducts(),
+          adminApi.listStock()
         ]);
         const s = setRes.settings;
         setSettings(s);
         setCustomers(custRes.customers || []);
         setCatalogProducts(prodRes.products || []);
+        setStockList(stockRes.stock || []);
 
-        if (isNew) {
+        if (isRouteNew) {
           const invDate = todayIso();
           setInvoice({
             invoiceNumber: String(s.nextInvoiceNumber || 1),
@@ -110,14 +297,25 @@ export default function InvoiceEditorPage({ invoiceId, onNavigate }) {
           });
           setShareLinks([]);
           setHistory([]);
+          setMode('edit');
         } else {
           const invRes = await adminApi.getInvoice(invoiceId);
-          setInvoice(invRes.invoice);
+          setInvoice({
+            ...invRes.invoice,
+            items: (invRes.invoice.items || []).map((it) => ({
+              ...it,
+              productId: it.productId || ''
+            }))
+          });
           setPaymentInput(String(invRes.invoice.receivedAmount ?? 0));
           setShareLinks(invRes.shareLinks || []);
           setHistory(invRes.history || []);
           if (invRes.invoice.status === 'final' || invRes.invoice.status === 'cancelled') {
             setMode('preview');
+            await refreshReturnable(invRes.invoice.id);
+          } else {
+            setMode('edit');
+            setReturnable(null);
           }
         }
       } catch (err) {
@@ -127,7 +325,7 @@ export default function InvoiceEditorPage({ invoiceId, onNavigate }) {
       }
     };
     load();
-  }, [invoiceId, isNew]);
+  }, [invoiceId, isRouteNew]);
 
   // Responsive scale for A4 preview on narrow screens
   useEffect(() => {
@@ -144,12 +342,20 @@ export default function InvoiceEditorPage({ invoiceId, onNavigate }) {
     return () => window.removeEventListener('resize', updateScale);
   }, [mode]);
 
+  const effectiveSettings = invoice?.settingsSnapshot || settings;
+  const isSaved = Boolean(invoice?.id);
+  const isNew = !isSaved;
+  const isLocked = invoice?.status === 'final' || invoice?.status === 'cancelled';
+
+  const projectedWarnings = useMemo(() => {
+    if (!invoice || isLocked) return [];
+    return computeProjectedStockWarnings(invoice.items, stockByProductId);
+  }, [invoice, isLocked, stockByProductId]);
+
   if (loading || !invoice || !settings) {
     return <p style={{ fontSize: '0.88rem', color: '#667166' }}>Loading invoice editor...</p>;
   }
 
-  const effectiveSettings = invoice.settingsSnapshot || settings;
-  const isLocked = invoice.status === 'final' || invoice.status === 'cancelled';
   const calc = calculateInvoice(invoice, effectiveSettings.state || 'Andhra Pradesh');
 
   const updateField = (key, value) => setInvoice((prev) => ({ ...prev, [key]: value }));
@@ -181,23 +387,51 @@ export default function InvoiceEditorPage({ invoiceId, onNavigate }) {
     });
   };
 
+  const selectProductForRow = (idx, productId) => {
+    if (!productId) {
+      setInvoice((prev) => {
+        const next = [...prev.items];
+        next[idx] = makeEmptyRow();
+        return { ...prev, items: next };
+      });
+      return;
+    }
+    const saved = productById.get(String(productId).toLowerCase());
+    if (!saved) return;
+    setInvoice((prev) => {
+      const next = [...prev.items];
+      const existingQty = next[idx]?.quantity ?? '';
+      next[idx] = {
+        productId: saved.id,
+        name: saved.name,
+        description: saved.description || '',
+        hsn: saved.hsn || '23099090',
+        quantity: existingQty,
+        unit: saved.unit || 'KGS',
+        rate: saved.rate !== '' && saved.rate !== undefined && saved.rate !== null ? saved.rate : '',
+        taxRate: saved.taxRate ?? 0
+      };
+      return { ...prev, items: next };
+    });
+  };
+
   const addCatalogProduct = (productId) => {
     if (!productId) return;
-    const saved = catalogProducts.find((p) => p.id === productId);
-    const preset = saved || INVOICE_PRODUCT_PRESETS.find((p) => p.catalogId === productId);
-    if (!preset) return;
+    const saved = productById.get(String(productId).toLowerCase());
+    if (!saved) return;
     setInvoice((prev) => ({
       ...prev,
       items: [
-        ...prev.items.filter((it) => it.name || it.rate || it.quantity),
+        ...prev.items.filter((it) => it.productId || it.name || it.rate || it.quantity),
         {
-          name: preset.name,
-          description: preset.description || '',
-          hsn: saved ? (saved.hsn || '') : (preset.defaultHsn || ''),
+          productId: saved.id,
+          name: saved.name,
+          description: saved.description || '',
+          hsn: saved.hsn || '23099090',
           quantity: '',
-          unit: saved ? (saved.unit || 'KGS') : (preset.defaultUnit || 'KGS'),
-          rate: saved && saved.rate !== '' && saved.rate !== undefined ? saved.rate : '',
-          taxRate: saved ? (saved.taxRate ?? 0) : (preset.defaultTaxRate ?? 0)
+          unit: saved.unit || 'KGS',
+          rate: saved.rate !== '' && saved.rate !== undefined && saved.rate !== null ? saved.rate : '',
+          taxRate: saved.taxRate ?? 0
         }
       ]
     }));
@@ -232,13 +466,15 @@ export default function InvoiceEditorPage({ invoiceId, onNavigate }) {
       setFeedback({ type: 'error', text: 'Bill To customer name is required.' });
       return;
     }
-    const validItems = invoice.items.filter((it) => String(it.name || '').trim());
+
+    const validItems = invoice.items.filter(
+      (it) => String(it.productId || '').trim() || String(it.name || '').trim()
+    );
     if (validItems.length === 0) {
-      setFeedback({ type: 'error', text: 'Add at least one product row with a name.' });
+      setFeedback({ type: 'error', text: 'Select at least one product from the fixed catalogue.' });
       return;
     }
 
-    // Validate numeric inputs on both drafts and finalized invoices
     const rawRecv = invoice.receivedAmount === '' || invoice.receivedAmount === null || invoice.receivedAmount === undefined
       ? 0
       : Number(invoice.receivedAmount);
@@ -249,35 +485,66 @@ export default function InvoiceEditorPage({ invoiceId, onNavigate }) {
 
     for (let i = 0; i < validItems.length; i++) {
       const it = validItems[i];
-      const q = it.quantity === '' || it.quantity === null || it.quantity === undefined ? 0 : Number(it.quantity);
-      const r = it.rate === '' || it.rate === null || it.rate === undefined ? 0 : Number(it.rate);
-      const t = it.taxRate === '' || it.taxRate === null || it.taxRate === undefined ? 0 : Number(it.taxRate);
-      if (!Number.isFinite(q) || q < 0) {
-        setFeedback({ type: 'error', text: `Quantity for item #${i + 1} (${it.name}) must be a valid non-negative number.` });
+      const label = it.name || `item #${i + 1}`;
+      if (targetStatus === 'final' && !String(it.productId || '').trim()) {
+        setFeedback({
+          type: 'error',
+          text: `Item #${i + 1} (${label}) must be selected from the five-product catalogue before finalizing.`
+        });
         return;
       }
+
+      const qtyStr = String(it.quantity ?? '').trim();
+      if (qtyStr === '') {
+        if (targetStatus === 'final') {
+          setFeedback({ type: 'error', text: `Quantity is required for item #${i + 1} (${label}).` });
+          return;
+        }
+      } else {
+        if (!DECIMAL_3_RE.test(qtyStr)) {
+          setFeedback({
+            type: 'error',
+            text: `Quantity for item #${i + 1} (${label}) must be a non-negative number with at most 3 decimal places.`
+          });
+          return;
+        }
+        const qDec = new Decimal(qtyStr);
+        if (targetStatus === 'final' && qDec.lte(0)) {
+          setFeedback({
+            type: 'error',
+            text: `Quantity must be greater than zero for item #${i + 1} (${label}) before finalizing.`
+          });
+          return;
+        }
+      }
+
+      const r = it.rate === '' || it.rate === null || it.rate === undefined ? 0 : Number(it.rate);
+      const t = it.taxRate === '' || it.taxRate === null || it.taxRate === undefined ? 0 : Number(it.taxRate);
       if (!Number.isFinite(r) || r < 0) {
-        setFeedback({ type: 'error', text: `Rate for item #${i + 1} (${it.name}) must be a valid non-negative number.` });
+        setFeedback({ type: 'error', text: `Rate for item #${i + 1} (${label}) must be a valid non-negative number.` });
         return;
       }
       if (!Number.isFinite(t) || t < 0 || t > 100) {
-        setFeedback({ type: 'error', text: `Tax rate for item #${i + 1} (${it.name}) must be between 0% and 100%.` });
+        setFeedback({ type: 'error', text: `Tax rate for item #${i + 1} (${label}) must be between 0% and 100%.` });
         return;
       }
       if (targetStatus === 'final') {
         if (!String(it.hsn || '').trim()) {
-          setFeedback({ type: 'error', text: `HSN code is required for item #${i + 1} (${it.name}) before finalizing.` });
+          setFeedback({ type: 'error', text: `HSN code is required for item #${i + 1} (${label}) before finalizing.` });
           return;
         }
-        if (q <= 0) {
-          setFeedback({ type: 'error', text: `Quantity must be greater than zero for item #${i + 1} (${it.name}) before finalizing.` });
+        if (String(it.unit || 'KGS').trim().toUpperCase() !== 'KGS') {
+          setFeedback({ type: 'error', text: `Unit for item #${i + 1} (${label}) must be KGS.` });
           return;
         }
       }
     }
 
     if (targetStatus === 'final') {
-      const finalCalc = calculateInvoice({ ...invoice, items: validItems, receivedAmount: rawRecv }, effectiveSettings.state || 'Andhra Pradesh');
+      const finalCalc = calculateInvoice(
+        { ...invoice, items: validItems, receivedAmount: rawRecv },
+        effectiveSettings.state || 'Andhra Pradesh'
+      );
       if (rawRecv > finalCalc.grandTotal) {
         setFeedback({
           type: 'error',
@@ -285,15 +552,20 @@ export default function InvoiceEditorPage({ invoiceId, onNavigate }) {
         });
         return;
       }
-    }
 
-    if (
-      targetStatus === 'final' &&
-      !window.confirm(
-        'Finalize this invoice? Once finalized, invoice contents are locked to preserve the audit trail (you can still record payments or cancel with a reason).'
-      )
-    ) {
-      return;
+      const shortageMsg = projectedWarnings.length > 0
+        ? `\n\nStock Shortage Warning (allowed):\n${projectedWarnings
+            .map((w) => `- ${w.productName}: Requesting ${w.requestedQtyDisplay} KGS, Available ${w.availableQtyDisplay} KGS -> Projected Balance ${w.newBalanceDisplay} KGS`)
+            .join('\n')}`
+        : '';
+
+      if (
+        !window.confirm(
+          `Finalize this invoice? Stock will be deducted atomically and invoice contents will be locked.${shortageMsg}`
+        )
+      ) {
+        return;
+      }
     }
 
     setSaving(true);
@@ -303,24 +575,73 @@ export default function InvoiceEditorPage({ invoiceId, onNavigate }) {
         items: validItems,
         status: targetStatus
       };
+
+      const finalizeSlot = `sr_idem:inv:fin:${isNew ? 'new' : invoice.id}`;
+      if (targetStatus === 'final') {
+        const fingerprint = buildFinalizeFingerprint({ isNew, invoiceId, invoice, validItems });
+        const idempotencyKey = resolvePendingOpKey(finalizeSlot, 'inv-fin', fingerprint);
+        finalizeKeyRef.current = { fingerprint, key: idempotencyKey };
+        payload.idempotencyKey = idempotencyKey;
+      }
+
       const res = isNew
         ? await adminApi.createInvoice(payload)
         : await adminApi.updateInvoice(invoice.id, payload);
-      setInvoice(res.invoice);
+
+      const wasNew = isNew;
+      if (targetStatus === 'final') {
+        clearPendingOpKey(finalizeSlot);
+        finalizeKeyRef.current = { fingerprint: '', key: '' };
+        setFinalizedWarnings(Array.isArray(res.stockWarnings) ? res.stockWarnings : []);
+        setMode('preview');
+      }
+
+      setInvoice({
+        ...res.invoice,
+        items: (res.invoice.items || []).map((it) => ({
+          ...it,
+          productId: it.productId || ''
+        }))
+      });
       setPaymentInput(String(res.invoice.receivedAmount ?? 0));
       setFeedback({
-        type: 'success',
-        text: targetStatus === 'final' ? 'Invoice finalized and locked.' : 'Draft saved.'
+        type: targetStatus === 'final' && res.stockWarnings?.length > 0 ? 'warning' : 'success',
+        text:
+          targetStatus === 'final'
+            ? res.stockWarnings?.length > 0
+              ? 'Invoice finalized and stock deducted. Review the stock shortage warning below.'
+              : 'Invoice finalized, locked, and stock deducted.'
+            : 'Draft saved (no stock deducted).'
       });
-      if (isNew) {
+
+      await refreshStock();
+      if (wasNew && targetStatus !== 'final') {
         onNavigate(`/admin/invoices/${res.invoice.id}`);
       } else {
         const refreshed = await adminApi.getInvoice(res.invoice.id);
         setHistory(refreshed.history || []);
         setShareLinks(refreshed.shareLinks || []);
+        if (targetStatus === 'final') {
+          await refreshReturnable(res.invoice.id);
+        }
+        if (wasNew && targetStatus === 'final') {
+          window.history.replaceState({}, '', `/admin/invoices/${res.invoice.id}`);
+        }
       }
     } catch (err) {
-      setFeedback({ type: 'error', text: err.message });
+      // Keep pending key intact on uncertain/network/5xx outcomes (even across refreshes!)
+      if (targetStatus === 'final' && err?.status && !isUncertainOutcomeError(err) && err.status !== 409) {
+        clearPendingOpKey(`sr_idem:inv:fin:${isNew ? 'new' : invoice.id}`);
+        finalizeKeyRef.current = { fingerprint: '', key: '' };
+      }
+      const uncertainHint =
+        targetStatus === 'final' && isUncertainOutcomeError(err)
+          ? ' Response outcome is uncertain. This finalization key is preserved — retry the exact same values, or check Invoice History before editing.'
+          : '';
+      setFeedback({ type: 'error', text: `${err.message}${uncertainHint}` });
+      if (targetStatus === 'final') {
+        await refreshStock();
+      }
     } finally {
       setSaving(false);
     }
@@ -341,7 +662,10 @@ export default function InvoiceEditorPage({ invoiceId, onNavigate }) {
     }
     try {
       const res = await adminApi.recordPayment(invoice.id, amt);
-      setInvoice(res.invoice);
+      setInvoice({
+        ...res.invoice,
+        items: (res.invoice.items || []).map((it) => ({ ...it, productId: it.productId || '' }))
+      });
       const refreshed = await adminApi.getInvoice(invoice.id);
       setHistory(refreshed.history || []);
       setFeedback({ type: 'success', text: 'Payment record updated.' });
@@ -350,18 +674,228 @@ export default function InvoiceEditorPage({ invoiceId, onNavigate }) {
     }
   };
 
-  const handleCancelInvoice = async () => {
+  const openReturnModal = () => {
+    const defaults = {};
+    for (const it of returnable?.items || []) {
+      if (Number(it.remainingQtyDisplay) > 0) {
+        defaults[it.productId] = '';
+      }
+    }
+    setReturnQtys(defaults);
+    setReturnReason('');
+    setReturnPhysicalOk(false);
+    setReturnResaleOk(false);
+    setReturnError('');
+    returnKeyRef.current = { fingerprint: '', key: '' };
+    setShowReturnModal(true);
+  };
+
+  const handleSubmitReturn = async (e) => {
+    e.preventDefault();
+    setReturnError('');
+    const reason = returnReason.trim();
+    if (!reason) {
+      setReturnError('A return reason is mandatory.');
+      return;
+    }
+    if (!returnPhysicalOk || !returnResaleOk) {
+      setReturnError('Confirm both physical receipt and resale-suitable condition before submitting.');
+      return;
+    }
+
+    const items = [];
+    for (const it of returnable?.items || []) {
+      const remDec = new Decimal(it.remainingQtyDisplay || '0');
+      if (remDec.lte(0)) continue;
+      const raw = String(returnQtys[it.productId] ?? '').trim();
+      if (!raw || raw === '0' || raw === '0.0' || raw === '0.00' || raw === '0.000') continue;
+      if (!DECIMAL_3_RE.test(raw)) {
+        setReturnError(`Return quantity for ${it.productName} must be a positive number with at most 3 decimal places.`);
+        return;
+      }
+      const qDec = new Decimal(raw);
+      if (qDec.lte(0)) continue;
+      if (qDec.gt(remDec)) {
+        setReturnError(
+          `Return quantity (${qDec.toFixed(3)} KGS) for ${it.productName} exceeds remaining returnable quantity (${remDec.toFixed(3)} KGS).`
+        );
+        return;
+      }
+      items.push({ productId: it.productId, quantity: qDec.toFixed(3) });
+    }
+
+    if (items.length === 0) {
+      setReturnError('Enter a positive return quantity for at least one product.');
+      return;
+    }
+
+    const returnSlot = `sr_idem:inv:ret:${invoice.id}`;
+    const fingerprint = JSON.stringify({
+      invoiceId: invoice.id,
+      items: [...items].sort((a, b) => a.productId.localeCompare(b.productId)),
+      reason,
+      physicallyReceived: true,
+      resaleSuitable: true
+    });
+    const returnKey = resolvePendingOpKey(returnSlot, 'ret', fingerprint);
+    returnKeyRef.current = { fingerprint, key: returnKey };
+
+    setReturning(true);
     try {
-      const res = await adminApi.cancelInvoice(invoice.id, cancelReason);
-      setInvoice(res.invoice);
-      setShowCancelBox(false);
+      const res = await adminApi.recordGoodsReturn(invoice.id, {
+        items,
+        reason,
+        physicallyReceived: true,
+        resaleSuitable: true,
+        idempotencyKey: returnKey
+      });
+      clearPendingOpKey(returnSlot);
+      returnKeyRef.current = { fingerprint: '', key: '' };
+      setShowReturnModal(false);
+      if (res.returnable) setReturnable(res.returnable);
+      await refreshStock();
+      const refreshed = await adminApi.getInvoice(invoice.id);
+      setHistory(refreshed.history || []);
+      setFeedback({
+        type: 'success',
+        text: `${res.replayed ? 'Return already applied: ' : ''}Goods return recorded (${res.restoredItems.map((r) => `${r.productName} +${r.quantityDeltaDisplay} KGS`).join(', ')}). Stock balances updated.`
+      });
+    } catch (err) {
+      if (err?.status && !isUncertainOutcomeError(err) && err.status !== 409) {
+        clearPendingOpKey(returnSlot);
+        returnKeyRef.current = { fingerprint: '', key: '' };
+      }
+      const uncertainHint = isUncertainOutcomeError(err)
+        ? ' Response outcome is uncertain. This return key is preserved — retry the exact same values, or check Restoration History before changing values.'
+        : '';
+      setReturnError(`${err.message}${uncertainHint}`);
+    } finally {
+      setReturning(false);
+    }
+  };
+
+  const openCancelModal = () => {
+    const canRestore =
+      invoice.status === 'final' &&
+      Boolean(returnable?.hasStockDeductions) &&
+      Number(returnable?.totalRemainingQtyDisplay || 0) > 0;
+    const initEligible = {};
+    for (const it of returnable?.items || []) {
+      if (Number(it.remainingQtyDisplay) > 0) {
+        initEligible[it.productId] = it.remainingQtyDisplay;
+      }
+    }
+    setCancelEligibleQty(initEligible);
+    setCancelMode(canRestore ? 'no-restore' : 'no-restore');
+    setCancelConfirmCondition(false);
+    setCancelReason('');
+    setCancelError('');
+    cancelKeyRef.current = { fingerprint: '', key: '' };
+    setShowCancelModal(true);
+  };
+
+  const handleCancelInvoice = async (e) => {
+    e?.preventDefault?.();
+    setCancelError('');
+    const reason = cancelReason.trim();
+    if (!reason) {
+      setCancelError('A cancellation reason is mandatory.');
+      return;
+    }
+
+    const isDraft = invoice.status === 'draft';
+    const restoreStock = !isDraft && cancelMode === 'restore';
+    let eligibleItems = null;
+
+    if (restoreStock) {
+      if (!cancelConfirmCondition) {
+        setCancelError(
+          'Confirm that the eligible goods were never dispatched or have physically returned in resale-suitable condition.'
+        );
+        return;
+      }
+      const selected = [];
+      for (const it of returnable?.items || []) {
+        const remDec = new Decimal(it.remainingQtyDisplay || '0');
+        if (remDec.lte(0)) continue;
+        const raw = String(cancelEligibleQty[it.productId] ?? '').trim();
+        if (!raw || raw === '0' || raw === '0.0' || raw === '0.00' || raw === '0.000') continue;
+        if (!DECIMAL_3_RE.test(raw)) {
+          setCancelError(`Eligible quantity for ${it.productName} must have at most 3 decimal places.`);
+          return;
+        }
+        const qDec = new Decimal(raw);
+        if (qDec.lte(0)) continue;
+        if (qDec.gt(remDec)) {
+          setCancelError(
+            `Eligible restoration qty (${qDec.toFixed(3)} KGS) for ${it.productName} exceeds remaining returnable qty (${remDec.toFixed(3)} KGS).`
+          );
+          return;
+        }
+        selected.push({ productId: it.productId, quantity: qDec.toFixed(3) });
+      }
+      if (selected.length === 0) {
+        setCancelError('Enter a positive eligible quantity for at least one product, or choose Option B (without restoring stock).');
+        return;
+      }
+      eligibleItems = selected;
+    }
+
+    const payload = isDraft
+      ? { reason }
+      : {
+          reason,
+          restoreStock,
+          stockConditionConfirmed: restoreStock ? true : false,
+          ...(restoreStock ? { eligibleItems } : {})
+        };
+
+    const cancelSlot = `sr_idem:inv:cancel:${invoice.id}`;
+    if (!isDraft) {
+      const fingerprint = JSON.stringify({
+        invoiceId: invoice.id,
+        ...payload
+      });
+      const cancelKey = resolvePendingOpKey(cancelSlot, 'cancel', fingerprint);
+      cancelKeyRef.current = { fingerprint, key: cancelKey };
+      payload.idempotencyKey = cancelKey;
+    }
+
+    setCancelling(true);
+    try {
+      const res = await adminApi.cancelInvoice(invoice.id, payload);
+      if (!isDraft) clearPendingOpKey(cancelSlot);
+      cancelKeyRef.current = { fingerprint: '', key: '' };
+      setInvoice({
+        ...res.invoice,
+        items: (res.invoice.items || []).map((it) => ({ ...it, productId: it.productId || '' }))
+      });
+      setShowCancelModal(false);
       setCancelReason('');
+      await Promise.all([
+        refreshStock(),
+        refreshReturnable(invoice.id)
+      ]);
       const refreshed = await adminApi.getInvoice(invoice.id);
       setHistory(refreshed.history || []);
       setShareLinks(refreshed.shareLinks || []);
-      setFeedback({ type: 'warning', text: 'Invoice cancelled and recorded in audit log.' });
+      setFeedback({
+        type: 'warning',
+        text: res.restoreStock
+          ? `${res.replayed ? 'Cancellation already applied: ' : ''}Invoice cancelled and stock restored (${res.restoredItems.map((r) => `${r.productName} +${r.quantityDeltaDisplay} KGS`).join(', ')}).`
+          : `${res.replayed ? 'Cancellation already applied: ' : ''}Invoice cancelled without restoring stock and recorded in audit log.`
+      });
     } catch (err) {
-      setFeedback({ type: 'error', text: err.message });
+      if (!isDraft && err?.status && !isUncertainOutcomeError(err) && err.status !== 409) {
+        clearPendingOpKey(cancelSlot);
+        cancelKeyRef.current = { fingerprint: '', key: '' };
+      }
+      const uncertainHint = !isDraft && isUncertainOutcomeError(err)
+        ? ' Response outcome is uncertain. This cancellation key is preserved — retry the exact same values, or refresh the invoice first.'
+        : '';
+      setCancelError(`${err.message}${uncertainHint}`);
+    } finally {
+      setCancelling(false);
     }
   };
 
@@ -417,6 +951,44 @@ export default function InvoiceEditorPage({ invoiceId, onNavigate }) {
       {feedback.text && (
         <div className={`admin-banner admin-banner-${feedback.type} admin-no-print`}>
           <span>{feedback.text}</span>
+        </div>
+      )}
+
+      {/* Admin-only Post-Finalization Stock Shortage Warning (authoritative locked server balances) */}
+      {finalizedWarnings.length > 0 && (
+        <div className="admin-banner admin-banner-shortage admin-no-print">
+          <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 2 }} />
+          <div>
+            <strong>Admin Stock Shortage Notice (Not included on customer PDF):</strong>
+            <ul className="admin-warning-list">
+              {finalizedWarnings.map((w) => (
+                <li key={w.productId}>
+                  <strong>{w.productName}</strong>: Available {w.availableQtyDisplay} {w.unit}, Deducted {w.requestedQtyDisplay} {w.unit} → New Balance{' '}
+                  <strong>{w.newBalanceDisplay} {w.unit}</strong> (Existing shortage: {w.existingShortageDisplay} {w.unit}, Additional shortage: {w.additionalShortageDisplay} {w.unit}, Total shortage: {w.totalShortageDisplay} {w.unit})
+                </li>
+              ))}
+            </ul>
+          </div>
+        </div>
+      )}
+
+      {/* Admin-only Projected Stock Shortage Warning (pre-finalization, advisory) */}
+      {!isLocked && projectedWarnings.length > 0 && (
+        <div className="admin-banner admin-banner-shortage admin-no-print">
+          <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 2 }} />
+          <div>
+            <strong>Insufficient Stock Warning — Finalizing is still allowed (Admin only):</strong>
+            <ul className="admin-warning-list">
+              {projectedWarnings.map((w) => (
+                <li key={w.productId}>
+                  <strong>{w.productName}</strong>
+                  {w.rowCount > 1 ? ` (aggregated across ${w.rowCount} rows)` : ''}: Available{' '}
+                  {w.availableQtyDisplay} {w.unit}, Requested {w.requestedQtyDisplay} {w.unit} → Projected Balance{' '}
+                  <strong>{w.newBalanceDisplay} {w.unit}</strong> (Existing shortage: {w.existingShortageDisplay} {w.unit}, Additional shortage: {w.additionalShortageDisplay} {w.unit}, Total shortage: {w.totalShortageDisplay} {w.unit})
+                </li>
+              ))}
+            </ul>
+          </div>
         </div>
       )}
 
@@ -698,7 +1270,7 @@ export default function InvoiceEditorPage({ invoiceId, onNavigate }) {
                 <div className="admin-actions-row">
                   <select
                     className="admin-select"
-                    style={{ width: 'auto', minWidth: 200 }}
+                    style={{ width: 'auto', minWidth: 220 }}
                     defaultValue=""
                     onChange={(e) => {
                       addCatalogProduct(e.target.value);
@@ -706,12 +1278,18 @@ export default function InvoiceEditorPage({ invoiceId, onNavigate }) {
                     }}
                   >
                     <option value="">+ Add from product catalogue</option>
-                    {(catalogProducts.length > 0 ? catalogProducts : INVOICE_PRODUCT_PRESETS.map((p) => ({ id: p.catalogId, name: p.name }))).map((p) => (
-                      <option key={p.id} value={p.id}>{p.name}</option>
-                    ))}
+                    {catalogProducts.map((p) => {
+                      const s = stockByProductId.get(String(p.id).toLowerCase());
+                      const balText = s ? `${s.stockQtyDisplay} KGS` : '';
+                      return (
+                        <option key={p.id} value={p.id}>
+                          {p.name}{balText ? ` (${balText})` : ''}
+                        </option>
+                      );
+                    })}
                   </select>
                   <button type="button" className="admin-btn admin-btn-outline admin-btn-sm" onClick={addEmptyRow}>
-                    <Plus size={14} /> Custom Row
+                    <Plus size={14} /> Add Row
                   </button>
                 </div>
               )}
@@ -722,9 +1300,9 @@ export default function InvoiceEditorPage({ invoiceId, onNavigate }) {
                 <thead>
                   <tr>
                     <th style={{ width: 44 }}>S.NO.</th>
-                    <th style={{ minWidth: 210 }}>ITEMS</th>
-                    <th style={{ width: 110 }}>HSN</th>
-                    <th style={{ width: 155 }}>QTY.</th>
+                    <th style={{ minWidth: 240 }}>ITEMS</th>
+                    <th style={{ width: 105 }}>HSN</th>
+                    <th style={{ width: 155 }}>QTY. (KGS)</th>
                     <th style={{ width: 100 }}>RATE</th>
                     <th style={{ width: 130 }}>TAX</th>
                     <th style={{ width: 105, textAlign: 'right' }}>AMOUNT</th>
@@ -734,18 +1312,46 @@ export default function InvoiceEditorPage({ invoiceId, onNavigate }) {
                 <tbody>
                   {invoice.items.map((item, idx) => {
                     const rowCalc = calc.items[idx] || { amount: 0, taxAmount: 0 };
+                    const pidLower = String(item.productId || '').toLowerCase();
+                    const stockInfo = pidLower ? stockByProductId.get(pidLower) : null;
+                    const rowWarning = pidLower
+                      ? projectedWarnings.find((w) => String(w.productId).toLowerCase() === pidLower)
+                      : null;
+                    const isUnlinked = !pidLower && Boolean(String(item.name || '').trim());
+
+                    let stockHintClass = 'admin-stock-hint';
+                    if (stockInfo) {
+                      if (stockInfo.status === 'Stock Shortage' || rowWarning) {
+                        stockHintClass += ' is-shortage';
+                      } else if (stockInfo.status === 'Low Stock') {
+                        stockHintClass += ' is-low';
+                      }
+                    }
+
                     return (
                       <tr key={idx}>
                         <td>{idx + 1}</td>
                         <td>
-                          <input
-                            className="admin-input"
-                            disabled={isLocked}
-                            placeholder="Product name"
-                            value={item.name}
-                            onChange={(e) => updateItem(idx, 'name', e.target.value)}
-                            style={{ marginBottom: 4 }}
-                          />
+                          {!isLocked ? (
+                            <select
+                              className="admin-select"
+                              value={item.productId || ''}
+                              onChange={(e) => selectProductForRow(idx, e.target.value)}
+                              style={{ marginBottom: 4 }}
+                            >
+                              <option value="">Select catalogue product...</option>
+                              {catalogProducts.map((p) => {
+                                const s = stockByProductId.get(String(p.id).toLowerCase());
+                                return (
+                                  <option key={p.id} value={p.id}>
+                                    {p.name}{s ? ` — ${s.stockQtyDisplay} KGS` : ''}
+                                  </option>
+                                );
+                              })}
+                            </select>
+                          ) : (
+                            <div style={{ fontWeight: 700, marginBottom: 2 }}>{item.name}</div>
+                          )}
                           <input
                             className="admin-input"
                             disabled={isLocked}
@@ -754,40 +1360,42 @@ export default function InvoiceEditorPage({ invoiceId, onNavigate }) {
                             onChange={(e) => updateItem(idx, 'description', e.target.value)}
                             style={{ fontSize: '0.78rem', padding: '0.35rem 0.55rem' }}
                           />
+                          {!isLocked && stockInfo && (
+                            <div className={stockHintClass}>
+                              Available: {stockInfo.stockQtyDisplay} {stockInfo.unit} ({stockInfo.status})
+                              {rowWarning ? ` — Shortage: ${rowWarning.totalShortageDisplay} ${stockInfo.unit}` : ''}
+                            </div>
+                          )}
+                          {!isLocked && isUnlinked && (
+                            <div className="admin-stock-hint is-unlinked">
+                              Unlinked legacy item ({item.name}) — select a catalogue product before finalizing.
+                            </div>
+                          )}
                         </td>
                         <td>
                           <input
                             className="admin-input"
-                            disabled={isLocked}
-                            placeholder="Confirm HSN"
-                            value={item.hsn}
-                            onChange={(e) => updateItem(idx, 'hsn', e.target.value)}
+                            disabled
+                            value={item.hsn || (item.productId ? '23099090' : '')}
+                            placeholder="Auto"
                           />
                         </td>
                         <td>
-                          <div style={{ display: 'flex', gap: 4 }}>
+                          <div style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
                             <input
                               type="number"
-                              step="any"
+                              step="0.001"
                               min="0"
                               className="admin-input"
                               disabled={isLocked}
-                              placeholder="0"
+                              placeholder="0.000"
                               value={item.quantity}
                               onChange={(e) => updateItem(idx, 'quantity', e.target.value)}
-                              style={{ width: '58%' }}
+                              style={{ width: '68%' }}
                             />
-                            <select
-                              className="admin-select"
-                              disabled={isLocked}
-                              value={item.unit}
-                              onChange={(e) => updateItem(idx, 'unit', e.target.value)}
-                              style={{ width: '42%', padding: '0.45rem 0.25rem' }}
-                            >
-                              {UNIT_OPTIONS.map((u) => (
-                                <option key={u} value={u}>{u}</option>
-                              ))}
-                            </select>
+                            <span style={{ fontSize: '0.78rem', fontWeight: 700, color: '#17391c' }}>
+                              KGS
+                            </span>
                           </div>
                         </td>
                         <td>
@@ -1016,42 +1624,371 @@ export default function InvoiceEditorPage({ invoiceId, onNavigate }) {
             )}
           </div>
 
+          {/* Goods Returns & Stock Restoration (Admin-only, final or cancelled invoices) */}
+          {(invoice.status === 'final' || invoice.status === 'cancelled') && (
+            <div className="admin-card">
+              <div className="admin-card-header">
+                <h2 className="admin-card-title">Goods Returns &amp; Stock Restoration (Admin Only)</h2>
+                {returnable?.hasStockDeductions && Number(returnable.totalRemainingQtyDisplay) > 0 && (
+                  <button
+                    type="button"
+                    className="admin-btn admin-btn-green admin-btn-sm"
+                    onClick={openReturnModal}
+                  >
+                    <RotateCcw size={14} /> Record Goods Return
+                  </button>
+                )}
+              </div>
+
+              {!returnable ? (
+                <p style={{ fontSize: '0.84rem', color: '#667166' }}>Loading returnable stock summary...</p>
+              ) : !returnable.hasStockDeductions ? (
+                <p style={{ fontSize: '0.84rem', color: '#667166' }}>
+                  Historical invoice — no recorded stock deductions exist for this invoice, so stock cannot be restored.
+                </p>
+              ) : (
+                <>
+                  <div className="admin-table-wrap">
+                    <table className="admin-table">
+                      <thead>
+                        <tr>
+                          <th>Product</th>
+                          <th style={{ textAlign: 'right' }}>Originally Deducted</th>
+                          <th style={{ textAlign: 'right' }}>Returned</th>
+                          <th style={{ textAlign: 'right' }}>Cancel Restored</th>
+                          <th style={{ textAlign: 'right' }}>Remaining Returnable</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {returnable.items.map((it) => (
+                          <tr key={it.productId}>
+                            <td style={{ fontWeight: 600 }}>{it.productName}</td>
+                            <td style={{ textAlign: 'right' }}>{it.deductedQtyDisplay} KGS</td>
+                            <td style={{ textAlign: 'right' }}>{it.returnedQtyDisplay} KGS</td>
+                            <td style={{ textAlign: 'right' }}>{it.cancelRestoredQtyDisplay} KGS</td>
+                            <td style={{ textAlign: 'right', fontWeight: 700, color: Number(it.remainingQtyDisplay) > 0 ? '#17391c' : '#667166' }}>
+                              {it.remainingQtyDisplay} KGS
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                  <p style={{ fontSize: '0.75rem', color: '#667166', marginTop: '0.5rem' }}>
+                    Returns restore physically received, resale-suitable stock only. Original invoice totals, GST, payments, and PDF snapshots remain unchanged (no automatic refunds or credit notes).
+                  </p>
+
+                  {returnable.returnHistory?.length > 0 && (
+                    <div style={{ marginTop: '0.9rem' }}>
+                      <div className="admin-label" style={{ marginBottom: '0.4rem' }}>Restoration History</div>
+                      <ul className="admin-audit-list">
+                        {returnable.returnHistory.map((op) => (
+                          <li key={op.returnOperationId} className="admin-audit-item" style={{ flexDirection: 'column', gap: '0.2rem' }}>
+                            <div style={{ display: 'flex', justifyContent: 'space-between', gap: '0.5rem', flexWrap: 'wrap', width: '100%' }}>
+                              <span>
+                                <strong>{op.movementType === 'INVOICE_CANCEL_RESTORE' ? 'Cancellation Restore' : 'Goods Return'}</strong>
+                                {' — '}{op.reason}
+                              </span>
+                              <span style={{ color: '#667166' }}>
+                                {op.actor} • {formatIst(op.createdAt)}
+                              </span>
+                            </div>
+                            <div style={{ fontSize: '0.76rem', color: '#17391c' }}>
+                              {op.items.map((r) => `${r.productName}: +${r.quantityDeltaDisplay} KGS (${r.previousBalanceDisplay} → ${r.newBalanceDisplay})`).join(' | ')}
+                            </div>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+
           {invoice.status !== 'cancelled' && (
             <div className="admin-card">
-              {!showCancelBox ? (
-                <button
-                  type="button"
-                  className="admin-btn admin-btn-danger admin-btn-sm"
-                  onClick={() => setShowCancelBox(true)}
-                >
-                  <Ban size={14} /> Cancel Invoice
-                </button>
-              ) : (
-                <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'center' }}>
-                  <input
-                    className="admin-input"
-                    style={{ flex: 1, minWidth: 240 }}
-                    placeholder="Reason for cancellation (required for audit trail)"
-                    value={cancelReason}
-                    onChange={(e) => setCancelReason(e.target.value)}
-                  />
-                  <button
-                    type="button"
-                    className="admin-btn admin-btn-danger admin-btn-sm"
-                    disabled={!cancelReason.trim()}
-                    onClick={handleCancelInvoice}
-                  >
-                    Confirm Cancel
-                  </button>
-                  <button
-                    type="button"
-                    className="admin-btn admin-btn-outline admin-btn-sm"
-                    onClick={() => setShowCancelBox(false)}
-                  >
-                    Keep
+              <button
+                type="button"
+                className="admin-btn admin-btn-danger admin-btn-sm"
+                onClick={openCancelModal}
+              >
+                <Ban size={14} /> Cancel Invoice
+              </button>
+            </div>
+          )}
+
+          {/* Goods Return Modal */}
+          {showReturnModal && (
+            <div className="admin-modal-backdrop admin-no-print" onClick={() => !returning && setShowReturnModal(false)}>
+              <div className="admin-modal" style={{ maxWidth: 640 }} onClick={(e) => e.stopPropagation()}>
+                <div className="admin-modal-header">
+                  <h3 className="admin-modal-title">Record Physical Goods Return</h3>
+                  <button type="button" className="admin-btn-icon" onClick={() => !returning && setShowReturnModal(false)}>
+                    <X size={16} />
                   </button>
                 </div>
-              )}
+
+                {returnError && (
+                  <div className="admin-banner admin-banner-error" style={{ marginBottom: '0.75rem' }}>
+                    <span>{returnError}</span>
+                  </div>
+                )}
+
+                <form onSubmit={handleSubmitReturn}>
+                  <div className="admin-table-wrap" style={{ marginBottom: '0.85rem' }}>
+                    <table className="admin-table">
+                      <thead>
+                        <tr>
+                          <th>Product</th>
+                          <th style={{ textAlign: 'right' }}>Deducted</th>
+                          <th style={{ textAlign: 'right' }}>Restored</th>
+                          <th style={{ textAlign: 'right' }}>Remaining</th>
+                          <th style={{ width: 130 }}>Return Qty (KGS)</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {(returnable?.items || [])
+                          .filter((it) => Number(it.remainingQtyDisplay) > 0)
+                          .map((it) => (
+                            <tr key={it.productId}>
+                              <td style={{ fontWeight: 600 }}>{it.productName}</td>
+                              <td style={{ textAlign: 'right' }}>{it.deductedQtyDisplay}</td>
+                              <td style={{ textAlign: 'right' }}>{it.restoredQtyDisplay}</td>
+                              <td style={{ textAlign: 'right', fontWeight: 700 }}>{it.remainingQtyDisplay}</td>
+                              <td>
+                                <input
+                                  type="number"
+                                  step="0.001"
+                                  min="0"
+                                  max={it.remainingQtyDisplay}
+                                  className="admin-input"
+                                  placeholder="0.000"
+                                  disabled={returning}
+                                  value={returnQtys[it.productId] ?? ''}
+                                  onChange={(e) =>
+                                    setReturnQtys((prev) => ({ ...prev, [it.productId]: e.target.value }))
+                                  }
+                                />
+                              </td>
+                            </tr>
+                          ))}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  <div className="admin-field" style={{ marginBottom: '0.75rem' }}>
+                    <label className="admin-label">Return Reason *</label>
+                    <textarea
+                      className="admin-textarea"
+                      rows={2}
+                      disabled={returning}
+                      placeholder="e.g. Dealer returned unopened buckets"
+                      value={returnReason}
+                      onChange={(e) => setReturnReason(e.target.value)}
+                    />
+                  </div>
+
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem', marginBottom: '0.5rem' }}>
+                    <label className="admin-checkbox-row">
+                      <input
+                        type="checkbox"
+                        disabled={returning}
+                        checked={returnPhysicalOk}
+                        onChange={(e) => setReturnPhysicalOk(e.target.checked)}
+                      />
+                      <span>I confirm the returned goods have been physically received.</span>
+                    </label>
+                    <label className="admin-checkbox-row">
+                      <input
+                        type="checkbox"
+                        disabled={returning}
+                        checked={returnResaleOk}
+                        onChange={(e) => setReturnResaleOk(e.target.checked)}
+                      />
+                      <span>I confirm the returned goods are in resale-suitable condition.</span>
+                    </label>
+                  </div>
+
+                  <div className="admin-modal-footer">
+                    <button
+                      type="button"
+                      className="admin-btn admin-btn-outline admin-btn-sm"
+                      disabled={returning}
+                      onClick={() => setShowReturnModal(false)}
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="submit"
+                      className="admin-btn admin-btn-green admin-btn-sm"
+                      disabled={returning}
+                    >
+                      {returning ? 'Submitting...' : 'Submit Return'}
+                    </button>
+                  </div>
+                </form>
+              </div>
+            </div>
+          )}
+
+          {/* Cancel Invoice Modal */}
+          {showCancelModal && (
+            <div className="admin-modal-backdrop admin-no-print" onClick={() => !cancelling && setShowCancelModal(false)}>
+              <div className="admin-modal" style={{ maxWidth: 620 }} onClick={(e) => e.stopPropagation()}>
+                <div className="admin-modal-header">
+                  <h3 className="admin-modal-title">Cancel Invoice #{invoice.invoiceNumber}</h3>
+                  <button type="button" className="admin-btn-icon" onClick={() => !cancelling && setShowCancelModal(false)}>
+                    <X size={16} />
+                  </button>
+                </div>
+
+                {cancelError && (
+                  <div className="admin-banner admin-banner-error" style={{ marginBottom: '0.75rem' }}>
+                    <span>{cancelError}</span>
+                  </div>
+                )}
+
+                <form onSubmit={handleCancelInvoice}>
+                  {invoice.status === 'draft' ? (
+                    <div className="admin-modal-meta">
+                      <span>Draft invoice — no stock was deducted, so no stock movements will be created.</span>
+                    </div>
+                  ) : (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.6rem', marginBottom: '0.85rem' }}>
+                      <label className="admin-checkbox-row" style={{ alignItems: 'flex-start', padding: '0.6rem 0.75rem', border: '1px solid #d7e8cf', borderRadius: 8, background: cancelMode === 'restore' ? '#f3f9ef' : '#ffffff' }}>
+                        <input
+                          type="radio"
+                          name="cancelMode"
+                          checked={cancelMode === 'restore'}
+                          disabled={
+                            cancelling ||
+                            !returnable?.hasStockDeductions ||
+                            Number(returnable?.totalRemainingQtyDisplay || 0) <= 0
+                          }
+                          onChange={() => setCancelMode('restore')}
+                          style={{ marginTop: 3 }}
+                        />
+                        <span>
+                          <strong>A. Cancel and restore eligible stock</strong>
+                          <div style={{ fontSize: '0.78rem', color: '#556155', marginTop: 2 }}>
+                            {!returnable?.hasStockDeductions
+                              ? 'Unavailable — historical invoice has no recorded stock deductions.'
+                              : Number(returnable?.totalRemainingQtyDisplay || 0) <= 0
+                                ? 'Unavailable — all deducted stock has already been restored.'
+                                : 'Restores eligible remaining quantities atomically as INVOICE_CANCEL_RESTORE movements.'}
+                          </div>
+                        </span>
+                      </label>
+
+                      {cancelMode === 'restore' && returnable?.hasStockDeductions && (
+                        <div style={{ paddingLeft: '0.5rem' }}>
+                          <div className="admin-table-wrap" style={{ marginBottom: '0.55rem' }}>
+                            <table className="admin-table">
+                              <thead>
+                                <tr>
+                                  <th>Product</th>
+                                  <th style={{ textAlign: 'right' }}>Remaining</th>
+                                  <th style={{ width: 130 }}>Restore Qty (KGS)</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {returnable.items
+                                  .filter((it) => Number(it.remainingQtyDisplay) > 0)
+                                  .map((it) => (
+                                    <tr key={it.productId}>
+                                      <td style={{ fontWeight: 600 }}>{it.productName}</td>
+                                      <td style={{ textAlign: 'right' }}>{it.remainingQtyDisplay} KGS</td>
+                                      <td>
+                                        <input
+                                          type="number"
+                                          step="0.001"
+                                          min="0"
+                                          max={it.remainingQtyDisplay}
+                                          className="admin-input"
+                                          disabled={cancelling}
+                                          value={cancelEligibleQty[it.productId] ?? ''}
+                                          onChange={(e) =>
+                                            setCancelEligibleQty((prev) => ({
+                                              ...prev,
+                                              [it.productId]: e.target.value
+                                            }))
+                                          }
+                                        />
+                                      </td>
+                                    </tr>
+                                  ))}
+                              </tbody>
+                            </table>
+                          </div>
+                          <label className="admin-checkbox-row">
+                            <input
+                              type="checkbox"
+                              disabled={cancelling}
+                              checked={cancelConfirmCondition}
+                              onChange={(e) => setCancelConfirmCondition(e.target.checked)}
+                            />
+                            <span style={{ fontSize: '0.82rem' }}>
+                              I confirm the eligible goods were never dispatched or have physically returned in resale-suitable condition.
+                            </span>
+                          </label>
+                        </div>
+                      )}
+
+                      <label className="admin-checkbox-row" style={{ alignItems: 'flex-start', padding: '0.6rem 0.75rem', border: '1px solid #d7e8cf', borderRadius: 8, background: cancelMode === 'no-restore' ? '#f3f9ef' : '#ffffff' }}>
+                        <input
+                          type="radio"
+                          name="cancelMode"
+                          checked={cancelMode === 'no-restore'}
+                          disabled={cancelling}
+                          onChange={() => setCancelMode('no-restore')}
+                          style={{ marginTop: 3 }}
+                        />
+                        <span>
+                          <strong>B. Cancel without restoring stock</strong>
+                          <div style={{ fontSize: '0.78rem', color: '#556155', marginTop: 2 }}>
+                            No stock changes now. Eligible physical returns can still be recorded later using Record Goods Return.
+                          </div>
+                        </span>
+                      </label>
+                    </div>
+                  )}
+
+                  <div className="admin-field">
+                    <label className="admin-label">Cancellation Reason *</label>
+                    <textarea
+                      className="admin-textarea"
+                      rows={2}
+                      disabled={cancelling}
+                      placeholder="Mandatory reason for cancellation (recorded in audit trail)"
+                      value={cancelReason}
+                      onChange={(e) => setCancelReason(e.target.value)}
+                    />
+                  </div>
+
+                  <p style={{ fontSize: '0.75rem', color: '#667166', marginTop: '0.5rem' }}>
+                    Cancelling preserves the invoice number permanently and revokes all active private share links.
+                  </p>
+
+                  <div className="admin-modal-footer">
+                    <button
+                      type="button"
+                      className="admin-btn admin-btn-outline admin-btn-sm"
+                      disabled={cancelling}
+                      onClick={() => setShowCancelModal(false)}
+                    >
+                      Keep Invoice
+                    </button>
+                    <button
+                      type="submit"
+                      className="admin-btn admin-btn-danger admin-btn-sm"
+                      disabled={cancelling}
+                    >
+                      {cancelling ? 'Cancelling...' : 'Confirm Cancellation'}
+                    </button>
+                  </div>
+                </form>
+              </div>
             </div>
           )}
 

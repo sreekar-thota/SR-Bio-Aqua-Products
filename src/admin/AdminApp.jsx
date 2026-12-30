@@ -7,6 +7,7 @@ import InvoicesPage from './InvoicesPage';
 import InvoiceEditorPage from './InvoiceEditorPage';
 import CustomersPage from './CustomersPage';
 import ProductsPage from './ProductsPage';
+import StockManagementPage from './StockManagementPage';
 import PaymentsPage from './PaymentsPage';
 import SalesReportsPage from './SalesReportsPage';
 import SettingsPage from './SettingsPage';
@@ -147,6 +148,17 @@ export default function AdminApp() {
   } else if (effectivePath === '/admin/products') {
     title = 'Products & Pricing';
     content = <ProductsPage />;
+  } else if (effectivePath === '/admin/stock') {
+    title = 'Stock Management';
+    content = (
+      <StockManagementPage
+        onNavigate={navigate}
+        onAuthExpired={() => {
+          setAuthState({ checked: true, authenticated: false, username: '', displayName: '', storage: null });
+          navigate('/admin/login', { replace: true });
+        }}
+      />
+    );
   } else if (effectivePath === '/admin/payments') {
     title = 'Payment Records';
     content = <PaymentsPage onNavigate={navigate} />;

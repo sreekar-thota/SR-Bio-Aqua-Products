@@ -27,11 +27,18 @@ import {
   createProduct,
   updateProduct,
   deleteProduct,
+  listStock,
+  addStock,
+  adjustStock,
+  updateLowStockThreshold,
+  listStockMovements,
   listInvoices,
   getInvoiceDetail,
   createInvoice,
   updateInvoice,
   recordPayment,
+  getInvoiceReturnable,
+  recordGoodsReturn,
   cancelInvoice,
   createShareToken,
   revokeShareToken,
@@ -394,8 +401,8 @@ export async function handleApiRequest(req, res) {
 
     if (pathname === '/api/admin/invoices' && method === 'POST') {
       const body = await readJsonBody(req);
-      const invoice = await createInvoice(body, actor);
-      sendJson(res, 201, { invoice });
+      const result = await createInvoice(body, actor);
+      sendJson(res, result.replayed ? 200 : 201, result);
       return true;
     }
 
@@ -412,8 +419,8 @@ export async function handleApiRequest(req, res) {
 
     if (invMatch && method === 'PUT') {
       const body = await readJsonBody(req);
-      const invoice = await updateInvoice(invMatch[1], body, actor);
-      sendJson(res, 200, { invoice });
+      const result = await updateInvoice(invMatch[1], body, actor);
+      sendJson(res, 200, result);
       return true;
     }
 
@@ -426,12 +433,33 @@ export async function handleApiRequest(req, res) {
       return true;
     }
 
-    // Cancel invoice (preserves number, revokes share links, logs audit)
+    // Returnable stock quantities derived from immutable stock_movements
+    const returnableMatch = pathname.match(/^\/api\/admin\/invoices\/([A-Za-z0-9-]+)\/returnable$/);
+    if (returnableMatch && method === 'GET') {
+      const data = await getInvoiceReturnable(returnableMatch[1]);
+      if (!data) {
+        sendJson(res, 404, { error: 'Invoice not found.' });
+        return true;
+      }
+      sendJson(res, 200, data);
+      return true;
+    }
+
+    // Record partial or full physical goods return (final or cancelled invoices with deductions)
+    const returnsMatch = pathname.match(/^\/api\/admin\/invoices\/([A-Za-z0-9-]+)\/returns$/);
+    if (returnsMatch && method === 'POST') {
+      const body = await readJsonBody(req);
+      const result = await recordGoodsReturn(returnsMatch[1], body, actor);
+      sendJson(res, result.replayed ? 200 : 201, result);
+      return true;
+    }
+
+    // Cancel invoice (preserves number, revokes share links, optional atomic stock restoration)
     const cancelMatch = pathname.match(/^\/api\/admin\/invoices\/([A-Za-z0-9-]+)\/cancel$/);
     if (cancelMatch && method === 'POST') {
       const body = await readJsonBody(req);
-      const invoice = await cancelInvoice(cancelMatch[1], body?.reason, actor);
-      sendJson(res, 200, { invoice });
+      const result = await cancelInvoice(cancelMatch[1], body, actor);
+      sendJson(res, 200, result);
       return true;
     }
 
@@ -492,6 +520,49 @@ export async function handleApiRequest(req, res) {
       return true;
     }
 
+    // --- STOCK MANAGEMENT ---
+    if (pathname === '/api/admin/stock' && method === 'GET') {
+      const stock = await listStock();
+      sendJson(res, 200, { stock });
+      return true;
+    }
+
+    if (pathname === '/api/admin/stock/add' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const result = await addStock(body, actor);
+      sendJson(res, result.replayed ? 200 : 201, result);
+      return true;
+    }
+
+    if (pathname === '/api/admin/stock/adjust' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const result = await adjustStock(body, actor);
+      sendJson(res, result.replayed ? 200 : 201, result);
+      return true;
+    }
+
+    const stockThrMatch = pathname.match(/^\/api\/admin\/stock\/([A-Za-z0-9-]+)\/threshold$/);
+    if (stockThrMatch && method === 'PUT') {
+      const body = await readJsonBody(req);
+      const stock = await updateLowStockThreshold(stockThrMatch[1], body, actor);
+      sendJson(res, 200, { stock });
+      return true;
+    }
+
+    if (pathname === '/api/admin/stock/movements' && method === 'GET') {
+      const data = await listStockMovements({
+        productId: url.searchParams.get('productId') || '',
+        type: url.searchParams.get('type') || '',
+        invoiceRef: url.searchParams.get('invoiceRef') || '',
+        from: url.searchParams.get('from') || '',
+        to: url.searchParams.get('to') || '',
+        limit: url.searchParams.get('limit') || 50,
+        offset: url.searchParams.get('offset') || 0
+      });
+      sendJson(res, 200, data);
+      return true;
+    }
+
     // --- PAYMENT RECORDS ---
     if (pathname === '/api/admin/payments' && method === 'GET') {
       const data = await listPayments();
@@ -525,8 +596,8 @@ export async function handleApiRequest(req, res) {
       sendJson(res, 409, { error: 'A record with this unique value already exists.' });
       return true;
     }
-    if (err?.code === '22P02' || err?.code === '22007') {
-      sendJson(res, 400, { error: 'Invalid input identifier or format.' });
+    if (err?.code === '22P02' || err?.code === '22007' || err?.code === '22003') {
+      sendJson(res, 400, { error: 'Invalid input identifier or numeric format.' });
       return true;
     }
     if (err?.code === '23503') {

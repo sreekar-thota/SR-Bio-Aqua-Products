@@ -93,10 +93,45 @@ export const adminApi = {
     }),
   deleteProduct: (id) =>
     apiFetch(`/api/admin/products/${id}`, { method: 'DELETE' }),
-  cancelInvoice: (id, reason) =>
+
+  listStock: () => apiFetch('/api/admin/stock'),
+  addStock: (payload) =>
+    apiFetch('/api/admin/stock/add', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    }),
+  adjustStock: (payload) =>
+    apiFetch('/api/admin/stock/adjust', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    }),
+  updateStockThreshold: (productId, lowStockThreshold) =>
+    apiFetch(`/api/admin/stock/${productId}/threshold`, {
+      method: 'PUT',
+      body: JSON.stringify({ lowStockThreshold })
+    }),
+  listStockMovements: ({ productId = '', type = '', invoiceRef = '', from = '', to = '', limit = 20, offset = 0 } = {}) => {
+    const params = new URLSearchParams();
+    if (productId) params.set('productId', productId);
+    if (type) params.set('type', type);
+    if (invoiceRef) params.set('invoiceRef', invoiceRef);
+    if (from) params.set('from', from);
+    if (to) params.set('to', to);
+    params.set('limit', String(limit));
+    params.set('offset', String(offset));
+    return apiFetch(`/api/admin/stock/movements?${params.toString()}`);
+  },
+  getInvoiceReturnable: (id) =>
+    apiFetch(`/api/admin/invoices/${id}/returnable`),
+  recordGoodsReturn: (id, payload) =>
+    apiFetch(`/api/admin/invoices/${id}/returns`, {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    }),
+  cancelInvoice: (id, payload) =>
     apiFetch(`/api/admin/invoices/${id}/cancel`, {
       method: 'POST',
-      body: JSON.stringify({ reason })
+      body: JSON.stringify(typeof payload === 'string' ? { reason: payload } : payload)
     }),
 
   createShareToken: (id, expiresInDays = 7) =>

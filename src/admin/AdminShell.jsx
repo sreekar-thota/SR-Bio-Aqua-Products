@@ -5,6 +5,7 @@ import {
   FilePlus2,
   Users,
   Package,
+  Boxes,
   IndianRupee,
   BarChart3,
   Settings,
@@ -21,6 +22,7 @@ const NAV_ITEMS = [
   { path: '/admin/invoices', label: 'Invoice History', icon: FileText },
   { path: '/admin/customers', label: 'Customer Management', icon: Users },
   { path: '/admin/products', label: 'Products & Pricing', icon: Package },
+  { path: '/admin/stock', label: 'Stock Management', icon: Boxes },
   { path: '/admin/payments', label: 'Payment Records', icon: IndianRupee },
   { path: '/admin/reports', label: 'Sales Reports', icon: BarChart3 },
   { path: '/admin/settings', label: 'Settings', icon: Settings }
